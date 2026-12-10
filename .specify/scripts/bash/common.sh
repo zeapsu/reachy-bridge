@@ -155,8 +155,9 @@ _persist_feature_json() {
     # Ensure .specify/ directory exists
     mkdir -p "$repo_root/.specify"
 
-    # Refuse symlinks and write atomically via a sibling temp file
-    if [[ -L "$fj" ]]; then
+    # Refuse symlinks or directories and write atomically via a sibling temp file
+    if [[ -L "$fj" || -d "$fj" ]]; then
+        echo "ERROR: Refusing to overwrite symlink or directory at $fj" >&2
         return 1
     fi
     local tmp_fj
@@ -205,7 +206,7 @@ get_feature_paths() {
         # Persist to feature.json so future sessions without the env var still
         # work — unless the caller opted out for read-only resolution (#3025).
         if [[ "$no_persist" != true ]]; then
-            _persist_feature_json "$repo_root" "$SPECIFY_FEATURE_DIRECTORY"
+            _persist_feature_json "$repo_root" "$SPECIFY_FEATURE_DIRECTORY" || return 1
         fi
     elif [[ -f "$repo_root/.specify/feature.json" ]]; then
         local _fd
