@@ -138,7 +138,17 @@ read_feature_json_feature_directory() {
 _persist_feature_json() {
     local repo_root="$1"
     local feature_dir_value="$2"
+    if [[ -z "$repo_root" ]]; then
+        echo "ERROR: Empty repository root passed to _persist_feature_json" >&2
+        return 1
+    fi
     local fj="$repo_root/.specify/feature.json"
+
+    # Refuse symlinks or directories before reading or writing
+    if [[ -L "$fj" || -d "$fj" ]]; then
+        echo "ERROR: Refusing to use symlink or directory at $fj" >&2
+        return 1
+    fi
 
     # Strip repo_root prefix if the value is absolute and under repo_root
     if [[ "$feature_dir_value" == "$repo_root/"* ]]; then
@@ -154,12 +164,6 @@ _persist_feature_json() {
 
     # Ensure .specify/ directory exists
     mkdir -p "$repo_root/.specify"
-
-    # Refuse symlinks or directories and write atomically via a sibling temp file
-    if [[ -L "$fj" || -d "$fj" ]]; then
-        echo "ERROR: Refusing to overwrite symlink or directory at $fj" >&2
-        return 1
-    fi
     local tmp_fj
     tmp_fj=$(mktemp "$repo_root/.specify/.feature.json.XXXXXX") || return 1
     if command -v jq >/dev/null 2>&1; then

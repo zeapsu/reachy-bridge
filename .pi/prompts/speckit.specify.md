@@ -98,7 +98,7 @@ Given that feature description, do this:
    - Set `SPEC_FILE` to `SPECIFY_FEATURE_DIRECTORY/spec.md`
    - Persist the resolved path to `.specify/feature.json` via the hardened atomic writer in `common.sh` (do not write `.specify/feature.json` directly):
      ```bash
-     bash -c 'source .specify/scripts/bash/common.sh && _persist_feature_json "$(get_repo_root)" "$1"' _ "<resolved feature dir>"
+     bash -c 'source .specify/scripts/bash/common.sh && root=$(get_repo_root) && _persist_feature_json "$root" "$1"' _ "<resolved feature dir>"
      ```
      Pass the actual resolved directory path value (for example, `specs/003-user-auth`), not the literal string `SPECIFY_FEATURE_DIRECTORY`.
      This allows downstream commands (`/speckit.plan`, `/speckit.tasks`, etc.) to locate the feature directory without relying on git branch name conventions.
