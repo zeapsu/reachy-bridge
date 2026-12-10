@@ -199,7 +199,7 @@ for f in controller/src/auth.rs controller/src/profiles.rs controller/src/main.r
     tools/hardware_qa_gate.sh tools/test_hardware_qa_gate.sh .github/workflows/hardware-qa-gate.yml \
     .gitignore web/CLAUDE.md controller/src/AGENTS.md web/.claude/skills/x/SKILL.md runtime/.mcp.json \
     .gitattributes controller/.gitattributes CLAUDE.local.md web/CLAUDE.local.md GEMINI.md AGENTS.override.md \
-    .cursor/rules/x.mdc .cursorrules .codex/config.toml .gemini/settings.json .windsurf/rules/x.md \
+    .pi/prompts/speckit.specify.md .specify/scripts/bash/common.sh .specify/extensions.yml .cursor/rules/x.mdc .cursorrules .codex/config.toml .gemini/settings.json .windsurf/rules/x.md \
     .windsurfrules .clinerules .clinerules/x.md .continue/config.yaml .roo/rules/x.md .aider.conf.yml \
     web/.cursor/rules/x.mdc .gitmodules tools/udev/99-reachy-mini-doa.rules tools/udev/new.rules \
     runtime/src/reachy_bridge_runtime/features/apps_venv_sync.py runtime/src/reachy_bridge_runtime/upstream.py \
