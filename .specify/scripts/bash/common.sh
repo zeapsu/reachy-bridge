@@ -155,12 +155,18 @@ _persist_feature_json() {
     # Ensure .specify/ directory exists
     mkdir -p "$repo_root/.specify"
 
-    # Write feature.json — prefer jq for safe JSON, fall back to printf
-    if command -v jq >/dev/null 2>&1; then
-        jq -cn --arg fd "$feature_dir_value" '{feature_directory:$fd}' > "$fj"
-    else
-        printf '{"feature_directory":"%s"}\n' "$(json_escape "$feature_dir_value")" > "$fj"
+    # Refuse symlinks and write atomically via a sibling temp file
+    if [[ -L "$fj" ]]; then
+        return 1
     fi
+    local tmp_fj
+    tmp_fj=$(mktemp "$repo_root/.specify/.feature.json.XXXXXX") || return 1
+    if command -v jq >/dev/null 2>&1; then
+        jq -cn --arg fd "$feature_dir_value" '{feature_directory:$fd}' > "$tmp_fj" || { rm -f "$tmp_fj"; return 1; }
+    else
+        printf '{"feature_directory":"%s"}\n' "$(json_escape "$feature_dir_value")" > "$tmp_fj" || { rm -f "$tmp_fj"; return 1; }
+    fi
+    mv -f "$tmp_fj" "$fj"
 }
 
 get_feature_paths() {
