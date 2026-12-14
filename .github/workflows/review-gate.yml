@@ -17,6 +17,10 @@ name: Review gate
 # pull_request_target and issue_comment run this file and the script as they
 # are on main, and nothing from the PR is checked out or run: the script only
 # reads the PR, its files and comments through the API.
+#
+# Needs a repository Actions policy allowing `pull_request_target`,
+# `issue_comment` and `workflow_dispatch` for this workflow (GitHub blocks
+# `pull_request_target` by default on public repositories).
 on:
   pull_request_target:
     # edited: a new base changes which files and PRs count. closed: an open

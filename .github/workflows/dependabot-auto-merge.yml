@@ -23,7 +23,9 @@ name: Dependabot auto-merge
 # fetch-metadata can't change how its own PR is judged. It checks nothing out.
 #
 # Needs the repository settings "Allow auto-merge" and "Allow squash merging",
-# and squash among the allowed merge methods of the main ruleset.
+# squash among the allowed merge methods of the main ruleset, and a repository
+# Actions policy allowing `pull_request_target` for this workflow (GitHub
+# blocks `pull_request_target` by default on public repositories).
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, labeled, unlabeled]
