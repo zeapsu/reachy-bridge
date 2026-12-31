@@ -39,52 +39,43 @@ _pending: set[asyncio.Task[None]] = set()
 # through, so wait for it to settle (up to this long) before acting.
 SETTLE_TIMEOUT = 60.0
 SETTLE_POLL = 0.5
+START_WAIT_POLL = 0.02
 
 
 class _MediaGate:
-    """Coordinate media acquisition with daemon start, stop and release across
-    event loops and worker threads."""
+    """Single-lock coordinator for media acquisition vs daemon start, stop,
+    release and task cancellation across event loops and worker threads.
+
+    ``lock`` protects all state transitions and fast synchronous teardown
+    (``media_server.stop()``), and is never held across ``media_server.start()``
+    or across any ``await`` point.
+    """
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        # Only held across synchronous media_server.stop() teardown and fast
-        # state transitions, never across a potentially blocking start().
-        # Lock order: cleanup_lock -> lock.
-        self.cleanup_lock = threading.Lock()
         self.generation = 0
+        self.starting = 0
         # Active Daemon.stop() calls in progress; blocks new acquires even
         # before upstream sets DaemonState.STOPPING.
         self.stopping = 0
-        # Generation that currently owns a running/starting media pipeline,
-        # or None when media is stopped/released/unowned.
-        self.media_owner_gen: int | None = None
+        # Single source of truth for whether the media pipeline should be up.
+        self.wanted = False
+        # Generation of the single active acquire_media() attempt, if any.
+        self.active_acquire_gen: int | None = None
         self.releases = 0
-        # Release generation with an in-flight or failed recovery that should
-        # be cleared before the next real Daemon.start() checks _media_released.
+        # Release generation with an active/scheduled bridge recovery that
+        # should be reconciled before the next real Daemon.start().
         self.pending_release_gen: int | None = None
 
 
 class _AppGuard:
-    """Ownership check carried by ``take_back`` into ``Daemon.acquire_media``."""
+    """Ownership context carried by ``take_back`` into ``Daemon.acquire_media``."""
 
     def __init__(self, daemon: Any, releases: int, manager: Any, monitor: Any) -> None:
         self.daemon = daemon
         self.releases = releases
         self.manager = manager
         self.monitor = monitor
-
-    def valid(self, gate: _MediaGate) -> bool:
-        return gate.releases == self.releases and not _newer_app_running(self.manager, self.monitor)
-
-
-class _AcquireAttempt:
-    def __init__(self, guard: _AppGuard | None) -> None:
-        self.guard = guard
-        self.finished = False
-        self.started = False
-
-    def still_valid(self, gate: _MediaGate) -> bool:
-        return self.guard is None or self.guard.valid(gate)
 
 
 _app_guard: contextvars.ContextVar[_AppGuard | None] = contextvars.ContextVar("media_return_app_guard", default=None)
@@ -102,42 +93,58 @@ def _gate(daemon: Any) -> _MediaGate:
         return gate
 
 
-def _mark_starting(gate: _MediaGate, daemon: Any) -> int | None:
-    with gate.cleanup_lock, gate.lock:
-        # Upstream Daemon.start() is a no-op when already running; don't
-        # invalidate an in-flight acquire on a redundant start().
+def _acquire_still_valid(gate: _MediaGate, daemon: Any, gen: int, expected_releases: int) -> bool:
+    return (
+        gate.active_acquire_gen == gen
+        and gate.wanted
+        and gate.stopping == 0
+        and gate.releases == expected_releases
+        and upstream.daemon_state(daemon) == "running"
+    )
+
+
+async def _start_daemon(original: Any, daemon: Any, *args: Any, **kwargs: Any) -> Any:
+    gate = _gate(daemon)
+    with gate.lock:
+        # Upstream Daemon.start() returns immediately when already running.
+        # Returning directly here avoids yielding before upstream runs and
+        # accidentally powering the daemon back on after an intervening stop.
         if upstream.daemon_state(daemon) == "running":
-            return None
-        # Reconcile any pending app/acquire recovery before upstream decides
+            return upstream.daemon_status_state(daemon)
+        # Reconcile any scheduled/in-flight recovery before upstream decides
         # whether to wire CommandServer.setup_media_server() and start media.
         if gate.pending_release_gen is not None:
             if gate.pending_release_gen == gate.releases and upstream.media_released(daemon):
                 upstream.forget_media_release(daemon)
             gate.pending_release_gen = None
+        gate.starting += 1
         gate.generation += 1
-        gate.media_owner_gen = None if upstream.media_released(daemon) else gate.generation
-        return gate.generation
-
-
-def _clear_start_owner(gate: _MediaGate, gen: int) -> None:
-    with gate.lock:
-        if gate.media_owner_gen == gen:
-            gate.media_owner_gen = None
-
-
-async def _start_daemon(original: Any, daemon: Any, *args: Any, **kwargs: Any) -> Any:
-    gate = _gate(daemon)
-    gen = await asyncio.to_thread(_mark_starting, gate, daemon)
-    if gen is None:
-        return await original(daemon, *args, **kwargs)
+        start_gen = gate.generation
+        gate.wanted = not upstream.media_released(daemon)
+        gate.active_acquire_gen = None
     try:
-        result = await original(daemon, *args, **kwargs)
-    except BaseException:
-        _clear_start_owner(gate, gen)
-        raise
-    if upstream.daemon_state(daemon) != "running":
-        _clear_start_owner(gate, gen)
-    return result
+        return await original(daemon, *args, **kwargs)
+    finally:
+        need_stop_relay = False
+        with gate.lock:
+            gate.starting -= 1
+            state = upstream.daemon_state(daemon)
+            if state != "running":
+                if gate.generation == start_gen:
+                    gate.wanted = False
+            elif gate.generation != start_gen or upstream.media_released(daemon):
+                # A release_media() or stop() intervened while start() was
+                # running (e.g. after upstream checked _media_released).
+                if upstream.media_released(daemon):
+                    gate.wanted = False
+            if not gate.wanted and upstream.media_running(daemon):
+                upstream.stop_media_server(daemon)
+                need_stop_relay = True
+        if need_stop_relay:
+            try:
+                await upstream.stop_central_relay(daemon)
+            except BaseException:
+                pass
 
 
 async def _stop_daemon(original: Any, daemon: Any, *args: Any, **kwargs: Any) -> Any:
@@ -145,102 +152,37 @@ async def _stop_daemon(original: Any, daemon: Any, *args: Any, **kwargs: Any) ->
     with gate.lock:
         gate.stopping += 1
         gate.generation += 1
-        gate.media_owner_gen = None
+        gate.wanted = False
+        gate.active_acquire_gen = None
     try:
         return await original(daemon, *args, **kwargs)
     finally:
         with gate.lock:
             gate.stopping -= 1
+            if not gate.wanted and upstream.media_running(daemon):
+                upstream.stop_media_server(daemon)
 
 
 async def _release_media(original: Any, daemon: Any, *args: Any, **kwargs: Any) -> Any:
     gate = _gate(daemon)
     with gate.lock:
         gate.generation += 1
-        gate.media_owner_gen = None
         gate.releases += 1
+        gate.wanted = False
+        gate.active_acquire_gen = None
         gate.pending_release_gen = None
     return await original(daemon, *args, **kwargs)
 
 
-def _begin_acquire(gate: _MediaGate, daemon: Any, attempt: _AcquireAttempt) -> int | None:
-    with gate.cleanup_lock, gate.lock:
-        if not attempt.still_valid(gate):
-            return None
-        if gate.stopping > 0:
-            if attempt.guard is None and upstream.media_released(daemon):
-                gate.pending_release_gen = gate.releases
-            return None
-        state = upstream.daemon_state(daemon)
-        if state in ("stopped", "not_initialized", "error"):
-            # Outside running, don't start the pipeline, but clear the release
-            # flag so the next Daemon.start() wires CommandServer and media.
-            if upstream.media_released(daemon):
-                upstream.forget_media_release(daemon)
-            if gate.pending_release_gen == gate.releases:
-                gate.pending_release_gen = None
-            return None
-        if state != "running" or not upstream.media_needs_acquire(daemon):
-            return None
-        gate.generation += 1
-        gate.media_owner_gen = gate.generation
-        if upstream.media_released(daemon):
-            gate.pending_release_gen = gate.releases
-        return gate.generation
-
-
-def _start_media_worker(gate: _MediaGate, daemon: Any, gen: int, attempt: _AcquireAttempt) -> tuple[bool, bool]:
-    """Start the media server and reconcile ownership inside the worker thread
-    so cancelling the awaiting asyncio task cannot orphan a running pipeline."""
-    try:
-        started = upstream.start_media_server(daemon)
-    except BaseException:
+async def _wait_for_start_to_settle(gate: _MediaGate, daemon: Any, expected_releases: int) -> None:
+    deadline = asyncio.get_running_loop().time() + SETTLE_TIMEOUT
+    while asyncio.get_running_loop().time() < deadline:
         with gate.lock:
-            attempt.finished = True
-            if gate.media_owner_gen == gen:
-                gate.media_owner_gen = None
-        raise
-    with gate.cleanup_lock, gate.lock:
-        attempt.finished = True
-        attempt.started = started
-        still_owner = (
-            gate.media_owner_gen == gen
-            and gate.stopping == 0
-            and upstream.daemon_state(daemon) == "running"
-            and attempt.still_valid(gate)
-        )
-        if not started:
-            if gate.media_owner_gen == gen:
-                gate.media_owner_gen = None
-            return False, still_owner
-        if still_owner:
-            return True, True
-        if gate.media_owner_gen == gen:
-            gate.media_owner_gen = None
-        if gate.media_owner_gen is None:
-            upstream.stop_media_server(daemon)
-        return True, False
-
-
-def _cancel_worker_acquire(gate: _MediaGate, daemon: Any, gen: int, attempt: _AcquireAttempt) -> None:
-    with gate.cleanup_lock, gate.lock:
-        if gate.media_owner_gen == gen:
-            gate.media_owner_gen = None
-        # If the worker already returned started=True before cancellation arrived,
-        # stop it now; otherwise the worker will see media_owner_gen is None and
-        # stop the pipeline itself when start_media_server() returns.
-        if attempt.finished and attempt.started and gate.media_owner_gen is None:
-            upstream.stop_media_server(daemon)
-
-
-def _revoke_and_stop_media(gate: _MediaGate, daemon: Any, gen: int) -> bool:
-    with gate.cleanup_lock, gate.lock:
-        if gate.media_owner_gen == gen:
-            gate.media_owner_gen = None
-        if gate.media_owner_gen is None:
-            upstream.stop_media_server(daemon)
-            return True
-        return False
+            if gate.releases != expected_releases or gate.stopping > 0:
+                return
+            if gate.starting == 0 and upstream.daemon_state(daemon) != "starting":
+                return
+        await asyncio.sleep(START_WAIT_POLL)
 
 
 async def _acquire_media(_original: Any, daemon: Any) -> None:
@@ -253,52 +195,170 @@ async def _acquire_media(_original: Any, daemon: Any) -> None:
     would start the central relay and leave media running on a stopped daemon.
     """
     gate = _gate(daemon)
-    guard = _app_guard.get()
-    attempt = _AcquireAttempt(guard if guard is not None and guard.daemon is daemon else None)
-    gen = await asyncio.to_thread(_begin_acquire, gate, daemon, attempt)
-    if gen is None:
-        return
-    try:
-        started, still_owner = await asyncio.to_thread(_start_media_worker, gate, daemon, gen, attempt)
-    except BaseException:
-        _cancel_worker_acquire(gate, daemon, gen, attempt)
-        raise
-    if not still_owner:
-        return
-    if not started:
-        await upstream.stop_central_relay(daemon)
-        raise RuntimeError("Media pipeline failed to start")
-    try:
-        await upstream.start_central_relay(daemon)
-    except BaseException:
-        if _revoke_and_stop_media(gate, daemon, gen):
-            await upstream.stop_central_relay(daemon)
-        raise
+    raw_guard = _app_guard.get()
+    guard = raw_guard if raw_guard is not None and raw_guard.daemon is daemon else None
+
+    # Capture expected release generation synchronously before any await so a
+    # subsequent release_media() can never be overwritten by a queued acquire.
     with gate.lock:
-        still_owner = (
-            gate.media_owner_gen == gen
-            and gate.stopping == 0
-            and upstream.daemon_state(daemon) == "running"
-            and attempt.still_valid(gate)
-        )
-        if still_owner:
-            upstream.forget_media_release(daemon)
+        expected_releases = guard.releases if guard is not None else gate.releases
+        need_wait_start = gate.starting > 0 or upstream.daemon_state(daemon) == "starting"
+
+    if need_wait_start:
+        await _wait_for_start_to_settle(gate, daemon, expected_releases)
+
+    # Reserve ownership synchronously under gate.lock (no await point inside
+    # reservation, so task cancellation cannot leave an orphaned reservation).
+    with gate.lock:
+        if gate.releases != expected_releases:
+            return
+        if guard is not None and _newer_app_running(guard.manager, guard.monitor):
+            return
+        if gate.stopping > 0:
+            if guard is None and upstream.media_released(daemon):
+                gate.pending_release_gen = gate.releases
+            return
+        state = upstream.daemon_state(daemon)
+        if state in ("stopped", "not_initialized", "error"):
+            # Outside running, don't start the pipeline, but clear the release
+            # flag so the next Daemon.start() wires CommandServer and media.
+            if upstream.media_released(daemon):
+                upstream.forget_media_release(daemon)
             if gate.pending_release_gen == gate.releases:
                 gate.pending_release_gen = None
             return
-        if gate.media_owner_gen == gen:
-            gate.media_owner_gen = None
-        unowned = gate.media_owner_gen is None
-    if unowned:
+        if state != "running" or not upstream.media_needs_acquire(daemon):
+            return
+        gate.generation += 1
+        gen = gate.generation
+        gate.wanted = True
+        gate.active_acquire_gen = gen
+        if upstream.media_released(daemon):
+            gate.pending_release_gen = gate.releases
+
+    worker_state = {"finished": False, "started": False}
+
+    def _start_media_worker() -> tuple[bool, bool]:
+        # Re-check ownership before touching hardware: if stop/release/cancel
+        # happened while queued in the executor, never start the pipeline.
+        with gate.lock:
+            if not _acquire_still_valid(gate, daemon, gen, expected_releases):
+                worker_state["finished"] = True
+                if gate.active_acquire_gen == gen:
+                    gate.active_acquire_gen = None
+                return False, False
+        started = False
+        try:
+            started = upstream.start_media_server(daemon)
+        finally:
+            with gate.lock:
+                worker_state["finished"] = True
+                worker_state["started"] = started
+                still_valid = _acquire_still_valid(gate, daemon, gen, expected_releases)
+                if not started:
+                    if gate.active_acquire_gen == gen:
+                        gate.active_acquire_gen = None
+                        gate.wanted = False
+                    if not gate.wanted and upstream.media_running(daemon):
+                        upstream.stop_media_server(daemon)
+                elif not still_valid:
+                    if gate.active_acquire_gen == gen:
+                        gate.active_acquire_gen = None
+                    if not gate.wanted:
+                        upstream.stop_media_server(daemon)
+        return started, still_valid
+
+    try:
+        started, still_valid = await asyncio.to_thread(_start_media_worker)
+    except BaseException:
+        with gate.lock:
+            if gate.active_acquire_gen == gen:
+                gate.active_acquire_gen = None
+                gate.wanted = False
+            # Stop immediately if the worker already finished (or an earlier
+            # superseded worker left media running). If this worker is still
+            # inside start_media_server(), its finally block will see wanted=False
+            # and stop the pipeline itself when start_media_server() returns.
+            if not gate.wanted and (
+                (worker_state["finished"] and worker_state["started"]) or upstream.media_running(daemon)
+            ):
+                upstream.stop_media_server(daemon)
+        raise
+
+    # Revalidate synchronously before starting the central signalling relay:
+    # stop/release could have happened after the worker exited and before this
+    # coroutine resumed.
+    with gate.lock:
+        if not started:
+            if not still_valid:
+                return
+            # Failed start while still the valid owner.
+            failed_as_owner = True
+        else:
+            failed_as_owner = False
+            if not still_valid or not _acquire_still_valid(gate, daemon, gen, expected_releases):
+                if gate.active_acquire_gen == gen:
+                    gate.active_acquire_gen = None
+                    gate.wanted = False
+                if not gate.wanted and upstream.media_running(daemon):
+                    upstream.stop_media_server(daemon)
+                return
+
+    if failed_as_owner:
         await upstream.stop_central_relay(daemon)
-        await asyncio.to_thread(_revoke_and_stop_media, gate, daemon, gen)
+        raise RuntimeError("Media pipeline failed to start")
+
+    try:
+        await upstream.start_central_relay(daemon)
+    except BaseException:
+        need_stop_relay = False
+        with gate.lock:
+            if gate.active_acquire_gen == gen:
+                gate.active_acquire_gen = None
+                gate.wanted = False
+            if not gate.wanted:
+                if upstream.media_running(daemon):
+                    upstream.stop_media_server(daemon)
+                need_stop_relay = True
+        if need_stop_relay:
+            try:
+                await upstream.stop_central_relay(daemon)
+            except BaseException:
+                pass
+        raise
+
+    need_stop_relay = False
+    with gate.lock:
+        if _acquire_still_valid(gate, daemon, gen, expected_releases):
+            upstream.forget_media_release(daemon)
+            if gate.pending_release_gen == gate.releases:
+                gate.pending_release_gen = None
+            gate.active_acquire_gen = None
+            return
+        if gate.active_acquire_gen == gen:
+            gate.active_acquire_gen = None
+            gate.wanted = False
+        if not gate.wanted:
+            # Tear down the pipeline synchronously before awaiting relay stop
+            # so cancelling stop_central_relay() cannot leave capture running.
+            if upstream.media_running(daemon):
+                upstream.stop_media_server(daemon)
+            need_stop_relay = True
+    if need_stop_relay:
+        await upstream.stop_central_relay(daemon)
 
 
 async def _start_app(original: Any, manager: Any, app_name: str, *args: Any, **kwargs: Any) -> Any:
     daemon = upstream.manager_daemon(manager)
     # A release from before the app (an operator, a tool, a network SDK
-    # client) isn't the app's to give back.
-    released_before = daemon is not None and upstream.media_released(daemon)
+    # client) isn't the app's to give back — unless it already belongs to a
+    # pending bridge recovery from the previous app.
+    released_before = False
+    if daemon is not None:
+        gate = _gate(daemon)
+        with gate.lock:
+            pending_ours = gate.pending_release_gen is not None and gate.pending_release_gen == gate.releases
+            released_before = upstream.media_released(daemon) and not pending_ours
     status = await original(manager, app_name, *args, **kwargs)
     monitor = upstream.app_monitor_task(manager)
     if monitor is not None and not released_before:
@@ -307,7 +367,19 @@ async def _start_app(original: Any, manager: Any, app_name: str, *args: Any, **k
 
 
 def _schedule(manager: Any, monitor: Any, app_name: str) -> None:
-    task = asyncio.get_running_loop().create_task(take_back(manager, monitor, app_name))
+    daemon = upstream.manager_daemon(manager)
+    releases: int | None = None
+    if daemon is not None:
+        gate = _gate(daemon)
+        with gate.lock:
+            releases = gate.releases
+            if (
+                upstream.media_released(daemon)
+                and upstream.daemon_state(daemon) != "error"
+                and not _newer_app_running(manager, monitor)
+            ):
+                gate.pending_release_gen = releases
+    task = asyncio.get_running_loop().create_task(take_back(manager, monitor, app_name, releases=releases))
     _pending.add(task)
     task.add_done_callback(_pending.discard)
 
@@ -339,27 +411,36 @@ def _clear_app_release(manager: Any, monitor: Any, daemon: Any, releases: int) -
         return True
 
 
-async def take_back(manager: Any, monitor: Any, app_name: str, settle_timeout: float = SETTLE_TIMEOUT) -> bool:
+async def take_back(
+    manager: Any,
+    monitor: Any,
+    app_name: str,
+    settle_timeout: float = SETTLE_TIMEOUT,
+    *,
+    releases: int | None = None,
+) -> bool:
     """Re-acquire the media ``app_name`` left released; True if it did."""
     daemon = upstream.manager_daemon(manager)
     if daemon is None or not upstream.media_released(daemon):
         return False
     gate = _gate(daemon)
     with gate.lock:
-        releases = gate.releases
+        if releases is None:
+            releases = gate.releases
+        if gate.releases != releases:
+            return False
+        if upstream.daemon_state(daemon) != "error" and not _newer_app_running(manager, monitor):
+            gate.pending_release_gen = releases
     state = await _settled_state(daemon, settle_timeout)
     if _newer_app_running(manager, monitor):
         # A newer app runs; the media is its to release or keep.
         return False
-    if not upstream.media_released(daemon):
-        return False
+    with gate.lock:
+        if gate.releases != releases or not upstream.media_released(daemon):
+            return False
     try:
         if state == "running":
             guard = _AppGuard(daemon, releases, manager, monitor)
-            with gate.lock:
-                if not guard.valid(gate):
-                    return False
-                gate.pending_release_gen = releases
             token = _app_guard.set(guard)
             try:
                 await upstream.acquire_media(daemon)
@@ -377,6 +458,9 @@ async def take_back(manager: Any, monitor: Any, app_name: str, settle_timeout: f
                 )
                 return True
             if state == "error":
+                with gate.lock:
+                    if gate.pending_release_gen == releases:
+                        gate.pending_release_gen = None
                 logger.warning(
                     "%s left the camera and microphone released; the daemon is %s, so they stay released",
                     app_name,
@@ -402,6 +486,9 @@ async def take_back(manager: Any, monitor: Any, app_name: str, settle_timeout: f
                 app_name,
             )
         return False
+    with gate.lock:
+        if gate.pending_release_gen == releases:
+            gate.pending_release_gen = None
     logger.warning(
         "%s left the camera and microphone released; the daemon is %s, so they stay released", app_name, state
     )

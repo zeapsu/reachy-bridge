@@ -848,6 +848,12 @@ def media_needs_acquire(daemon: Any) -> bool:
     return getattr(daemon, "_media_server", None) is not None and bool(daemon._media_down())
 
 
+def media_running(daemon: Any) -> bool:
+    """Whether ``daemon``'s media server currently reports its pipeline running."""
+    server = getattr(daemon, "_media_server", None)
+    return bool(getattr(server, "is_running", False)) if server is not None else False
+
+
 def start_media_server(daemon: Any) -> bool:
     """Start ``daemon``'s media server synchronously; False when absent or failed."""
     server = getattr(daemon, "_media_server", None)
@@ -885,11 +891,15 @@ def forget_media_release(daemon: Any) -> None:
     daemon._status.media_released = False
 
 
+def daemon_status_state(daemon: Any) -> Any:
+    """The raw ``DaemonState`` enum on ``daemon._status.state``, or None."""
+    return getattr(getattr(daemon, "_status", None), "state", None)
+
+
 def daemon_state(daemon: Any) -> str | None:
     """The daemon's state (``running``, ``stopped``, ``starting``...), read
     without asking the backend; None if it can't be read."""
-    state = getattr(getattr(daemon, "_status", None), "state", None)
-    return getattr(state, "value", None)
+    return getattr(daemon_status_state(daemon), "value", None)
 
 
 def local_camera_available() -> bool:

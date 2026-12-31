@@ -651,10 +651,11 @@ def test_acquire_cannot_override_in_progress_stop_before_stopping_state(
 def test_queued_app_recovery_cannot_override_newer_release(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """When an app exits and schedules take_back, a newer release_media() before
+    take_back runs must not be overwritten by the queued recovery."""
     _apply_media_return(monkeypatch)
     server = _FakeMediaServer()
-    daemon = _real_daemon(server, released=True)
-    gate = media_return._gate(daemon)
+    daemon = _real_daemon(server, released=False)
     relay_starts = 0
 
     async def start_relay() -> None:
@@ -668,22 +669,451 @@ def test_queued_app_recovery_cannot_override_newer_release(
     daemon._stop_central_signaling_relay = stop_relay  # type: ignore[method-assign]
 
     async def scenario() -> None:
+        exit_app = asyncio.Event()
         manager = types.SimpleNamespace(daemon=daemon, current_app=None)
-        # Hold cleanup_lock so the older take_back queues before _begin_acquire.
-        gate.cleanup_lock.acquire()
-        try:
-            recovery = asyncio.create_task(media_return.take_back(manager, None, "old-app"))
-            await asyncio.sleep(0.05)
-            # Newer release arrives while old recovery is queued.
+
+        async def monitor() -> None:
             await daemon.release_media()
-        finally:
-            gate.cleanup_lock.release()
-        assert await recovery is False
+            await exit_app.wait()
+
+        async def start_app_orig(mgr: Any, _name: str) -> str:
+            mgr.current_app = types.SimpleNamespace(monitor_task=asyncio.create_task(monitor()))
+            return "starting"
+
+        await media_return._start_app(start_app_orig, manager, "app1")
+        await asyncio.sleep(0)
+        exit_app.set()
+        await manager.current_app.monitor_task
+        # Monitor's done callback has queued take_back, but it hasn't run yet.
+        # An operator now issues a fresh release_media().
+        await daemon.release_media()
+        pending = list(media_return._pending)
+        if pending:
+            await asyncio.gather(*pending)
 
     asyncio.run(scenario())
     assert daemon.media_released is True
     assert server.start_calls == 0
     assert relay_starts == 0
+
+
+def test_app2_starting_during_app1_recovery_keeps_media_working(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Starting app2 while app1's take_back is inside media_server.start()
+    must not abort recovery and leave media dark (nor skip app2's own recovery
+    if app2 later releases media)."""
+    _apply_media_return(monkeypatch)
+    entered = threading.Event()
+    unblock = threading.Event()
+    server = _FakeMediaServer(started_event=entered, allow_finish=unblock)
+    daemon = _real_daemon(server, released=False)
+
+    async def noop() -> None:
+        pass
+
+    daemon._start_central_signaling_relay = noop  # type: ignore[method-assign]
+    daemon._stop_central_signaling_relay = noop  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        manager = types.SimpleNamespace(daemon=daemon, current_app=None)
+        app1_exit = asyncio.Event()
+        app2_exit = asyncio.Event()
+
+        async def start_app_orig(mgr: Any, name: str) -> str:
+            if name == "app1":
+
+                async def mon1() -> None:
+                    await daemon.release_media()
+                    await app1_exit.wait()
+
+                mgr.current_app = types.SimpleNamespace(monitor_task=asyncio.create_task(mon1()))
+            else:
+
+                async def mon2() -> None:
+                    await app2_exit.wait()
+
+                mgr.current_app = types.SimpleNamespace(monitor_task=asyncio.create_task(mon2()))
+            return "starting"
+
+        await media_return._start_app(start_app_orig, manager, "app1")
+        await asyncio.sleep(0)
+        app1_exit.set()
+        await manager.current_app.monitor_task
+        assert await asyncio.to_thread(entered.wait, 5)
+
+        # App2 starts while app1's recovery worker is still starting media.
+        await media_return._start_app(start_app_orig, manager, "app2")
+        unblock.set()
+        pending = list(media_return._pending)
+        if pending:
+            await asyncio.gather(*pending)
+
+        assert daemon.media_released is False
+        assert daemon.media_available is True
+
+        app2_exit.set()
+        await manager.current_app.monitor_task
+        pending = list(media_return._pending)
+        if pending:
+            await asyncio.gather(*pending)
+
+    asyncio.run(scenario())
+    assert daemon.media_released is False
+    assert daemon.media_available is True
+
+
+def test_app2_releasing_during_app1_recovery_still_recovers_on_app2_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If app2 starts during app1's in-flight recovery and also releases media,
+    app1's stale recovery aborts cleanly and app2's exit still recovers media."""
+    _apply_media_return(monkeypatch)
+    entered = threading.Event()
+    unblock = threading.Event()
+
+    class _TwoPhaseServer(_FakeMediaServer):
+        def start(self) -> bool:
+            self.start_calls += 1
+            if self.start_calls == 1:
+                entered.set()
+                unblock.wait(timeout=5)
+            self.is_running = True
+            return True
+
+    server = _TwoPhaseServer()
+    daemon = _real_daemon(server, released=False)
+
+    async def noop() -> None:
+        pass
+
+    daemon._start_central_signaling_relay = noop  # type: ignore[method-assign]
+    daemon._stop_central_signaling_relay = noop  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        manager = types.SimpleNamespace(daemon=daemon, current_app=None)
+        app1_exit = asyncio.Event()
+        app2_exit = asyncio.Event()
+
+        async def start_app_orig(mgr: Any, name: str) -> str:
+            if name == "app1":
+
+                async def mon1() -> None:
+                    await daemon.release_media()
+                    await app1_exit.wait()
+
+                mgr.current_app = types.SimpleNamespace(monitor_task=asyncio.create_task(mon1()))
+            else:
+
+                async def mon2() -> None:
+                    await daemon.release_media()
+                    await app2_exit.wait()
+
+                mgr.current_app = types.SimpleNamespace(monitor_task=asyncio.create_task(mon2()))
+            return "starting"
+
+        await media_return._start_app(start_app_orig, manager, "app1")
+        await asyncio.sleep(0)
+        app1_exit.set()
+        await manager.current_app.monitor_task
+        assert await asyncio.to_thread(entered.wait, 5)
+
+        await media_return._start_app(start_app_orig, manager, "app2")
+        await asyncio.sleep(0)
+        # App2 has released media; unblock app1's stale worker.
+        unblock.set()
+        for t in list(media_return._pending):
+            await t
+        assert daemon.media_released is True
+        assert server.is_running is False
+
+        # App2 exits: its own recovery runs because app1's pending recovery
+        # didn't look like a pre-existing operator release.
+        app2_exit.set()
+        await manager.current_app.monitor_task
+        for t in list(media_return._pending):
+            await t
+
+    asyncio.run(scenario())
+    assert daemon.media_released is False
+    assert daemon.media_available is True
+
+
+def test_acquire_during_starting_waits_and_acquires_media(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct acquire_media() arriving during Daemon.start()'s wake-up move
+    (after upstream skipped media) waits for start to finish and acquires."""
+    _apply_media_return(monkeypatch)
+    server = _FakeMediaServer()
+    daemon = _real_daemon(server, released=True)
+    daemon._status.state = DaemonState.STOPPED
+    _install_fake_backend(monkeypatch, daemon)
+    wake_entered = asyncio.Event()
+    wake_release = asyncio.Event()
+
+    async def noop() -> None:
+        pass
+
+    daemon._start_central_signaling_relay = noop  # type: ignore[method-assign]
+    daemon._stop_central_signaling_relay = noop  # type: ignore[method-assign]
+
+    orig_setup = daemon._setup_backend
+
+    def setup_with_wake(**kwargs: Any) -> Any:
+        backend = orig_setup(**kwargs)
+
+        def set_mode(_mode: Any) -> None:
+            pass
+
+        async def wake_up() -> None:
+            wake_entered.set()
+            await wake_release.wait()
+
+        backend.set_motor_control_mode = set_mode
+        backend.wake_up = wake_up
+        return backend
+
+    daemon._setup_backend = setup_with_wake  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        start_task = asyncio.create_task(daemon.start(mockup_sim=True, wake_up_on_start=True))
+        await asyncio.wait_for(wake_entered.wait(), timeout=5)
+        assert daemon.status().state == DaemonState.STARTING
+        acquire_task = asyncio.create_task(daemon.acquire_media())
+        await asyncio.sleep(0.05)
+        wake_release.set()
+        try:
+            assert await start_task == DaemonState.RUNNING
+            await acquire_task
+            assert daemon.media_released is False
+            assert daemon.media_available is True
+        finally:
+            loop = upstream.command_loop(daemon.commands) if daemon.commands is not None else None
+            await daemon.stop(goto_sleep_on_stop=False)
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(loop.stop)
+
+    asyncio.run(scenario())
+
+
+def test_rapid_restart_while_take_back_observes_stopping_still_wires_idle_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If take_back() starts while the daemon is STOPPING and a full stop+start
+    finishes inside SETTLE_POLL, pending_release_gen is already registered so
+    Daemon.start() clears the release and wires CommandServer.setup_media_server()."""
+    _apply_media_return(monkeypatch)
+    server = _FakeMediaServer()
+    daemon = _real_daemon(server, released=True)
+    daemon._status.state = DaemonState.STOPPING
+    _install_fake_backend(monkeypatch, daemon)
+
+    async def noop() -> None:
+        pass
+
+    daemon._start_central_signaling_relay = noop  # type: ignore[method-assign]
+    daemon._stop_central_signaling_relay = noop  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        manager = types.SimpleNamespace(daemon=daemon, current_app=None)
+        monkeypatch.setattr(media_return, "SETTLE_POLL", 0.2)
+        recovery = asyncio.create_task(media_return.take_back(manager, None, "app"))
+        await asyncio.sleep(0.02)
+        # Complete stop + start while take_back is sleeping in _settled_state.
+        await daemon.stop(goto_sleep_on_stop=False)
+        try:
+            assert await daemon.start(mockup_sim=True, wake_up_on_start=False) == DaemonState.RUNNING
+            await recovery
+            assert daemon.media_released is False
+            assert daemon.media_available is True
+            assert daemon.commands is not None
+            assert upstream.command_loop(daemon.commands) is not None
+            daemon.commands.request_idle_reset()
+            assert await idle_reset.pending(daemon.commands) is True
+            daemon.commands.cancel_idle_reset()
+        finally:
+            loop = upstream.command_loop(daemon.commands) if daemon.commands is not None else None
+            await daemon.stop(goto_sleep_on_stop=False)
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(loop.stop)
+
+    asyncio.run(scenario())
+
+
+def test_cancelling_second_acquire_does_not_orphan_first_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Acquire A blocked in media_server.start(), acquire B supersedes A and is
+    cancelled: when A finishes, it sees wanted=False and tears down capture."""
+    _apply_media_return(monkeypatch)
+    entered_a = threading.Event()
+    unblock_a = threading.Event()
+    entered_b = threading.Event()
+    unblock_b = threading.Event()
+
+    class _TwoWorkers(_FakeMediaServer):
+        def start(self) -> bool:
+            self.start_calls += 1
+            call = self.start_calls
+            if call == 1:
+                entered_a.set()
+                unblock_a.wait(timeout=5)
+            else:
+                entered_b.set()
+                unblock_b.wait(timeout=5)
+            self.is_running = True
+            return True
+
+    server = _TwoWorkers()
+    daemon = _real_daemon(server, released=True)
+
+    async def noop() -> None:
+        pass
+
+    daemon._start_central_signaling_relay = noop  # type: ignore[method-assign]
+    daemon._stop_central_signaling_relay = noop  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        task_a = asyncio.create_task(daemon.acquire_media())
+        assert await asyncio.to_thread(entered_a.wait, 5)
+        task_b = asyncio.create_task(daemon.acquire_media())
+        assert await asyncio.to_thread(entered_b.wait, 5)
+        task_b.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task_b
+        unblock_a.set()
+        unblock_b.set()
+        await task_a
+        await daemon.stop(goto_sleep_on_stop=False)
+
+    asyncio.run(scenario())
+    assert daemon.status().state == DaemonState.STOPPED
+    assert server.is_running is False
+    assert server.stop_calls >= 1
+
+
+def test_stop_after_worker_finish_and_cancel_during_relay_stop_leaves_pipeline_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If stop runs during relay start and relay teardown is cancelled, the
+    pipeline is already stopped synchronously before awaiting stop_central_relay."""
+    _apply_media_return(monkeypatch)
+    server = _FakeMediaServer()
+    daemon = _real_daemon(server, released=True)
+    relay_entered = asyncio.Event()
+    relay_release = asyncio.Event()
+    stop_relay_entered = asyncio.Event()
+
+    async def start_relay() -> None:
+        relay_entered.set()
+        await relay_release.wait()
+
+    async def stop_relay() -> None:
+        stop_relay_entered.set()
+        await asyncio.sleep(5)
+
+    daemon._start_central_signaling_relay = start_relay  # type: ignore[method-assign]
+    daemon._stop_central_signaling_relay = stop_relay  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        task = asyncio.create_task(daemon.acquire_media())
+        await asyncio.wait_for(relay_entered.wait(), timeout=5)
+        await daemon.stop(goto_sleep_on_stop=False)
+        relay_release.set()
+        await asyncio.wait_for(stop_relay_entered.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert daemon.status().state == DaemonState.STOPPED
+    assert server.is_running is False
+    assert server.stop_calls == 1
+
+
+def test_release_during_daemon_start_tears_down_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If release_media() completes after Daemon.start() checked _media_released
+    (inside setup_media_server), _start_daemon tears down the pipeline."""
+    from reachy_mini.daemon.commands import CommandServer
+
+    _apply_media_return(monkeypatch)
+    server = _FakeMediaServer()
+    daemon = _real_daemon(server, released=False)
+    daemon._status.state = DaemonState.STOPPED
+    _install_fake_backend(monkeypatch, daemon)
+
+    async def noop() -> None:
+        pass
+
+    daemon._start_central_signaling_relay = noop  # type: ignore[method-assign]
+    daemon._stop_central_signaling_relay = noop  # type: ignore[method-assign]
+
+    orig_setup_media = CommandServer.setup_media_server
+
+    def setup_media_with_release(self: CommandServer, media_server: Any) -> None:
+        orig_setup_media(self, media_server)
+        # Simulate release_media() completing on another loop mid-start.
+        t = threading.Thread(target=lambda: asyncio.run(daemon.release_media()))
+        t.start()
+        t.join(5)
+
+    monkeypatch.setattr(CommandServer, "setup_media_server", setup_media_with_release)
+
+    async def scenario() -> None:
+        try:
+            assert await daemon.start(mockup_sim=True, wake_up_on_start=False) == DaemonState.RUNNING
+            assert daemon.media_released is True
+            assert server.is_running is False
+            assert daemon.media_available is False
+        finally:
+            loop = upstream.command_loop(daemon.commands) if daemon.commands is not None else None
+            await daemon.stop(goto_sleep_on_stop=False)
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(loop.stop)
+
+    asyncio.run(scenario())
+    assert server.is_running is False
+
+
+def test_failed_start_after_stale_worker_stops_unowned_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a stale recovery worker finishes right before a new start() fails,
+    _start_daemon's finally tears down the unowned pipeline."""
+    _apply_media_return(monkeypatch)
+    entered = threading.Event()
+    unblock = threading.Event()
+    server = _FakeMediaServer(started_event=entered, allow_finish=unblock)
+    daemon = _real_daemon(server, released=True)
+
+    async def noop() -> None:
+        pass
+
+    daemon._start_central_signaling_relay = noop  # type: ignore[method-assign]
+    daemon._stop_central_signaling_relay = noop  # type: ignore[method-assign]
+
+    def failing_setup(**_kwargs: Any) -> Any:
+        unblock.set()
+        # Give stale worker time to finish while start() is in progress.
+        threading.Event().wait(0.05)
+        raise RuntimeError("no motors found")
+
+    daemon._setup_backend = failing_setup  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        recovery = asyncio.create_task(daemon.acquire_media())
+        assert await asyncio.to_thread(entered.wait, 5)
+        await daemon.stop(goto_sleep_on_stop=False)
+        state = await daemon.start(mockup_sim=True, wake_up_on_start=False)
+        assert state == DaemonState.ERROR
+        await recovery
+
+    asyncio.run(scenario())
+    assert server.is_running is False
+    assert daemon.media_available is False
 
 
 def test_cancelling_acquire_still_cleans_up_when_worker_finishes(
