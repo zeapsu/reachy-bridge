@@ -79,12 +79,14 @@ every symbol it relies on; `reachy-bridge-runtime --check` verifies them.
   stopped one forgets the release, so its next start brings media up. Since
   1.15.0 `acquire` also restarts a pipeline that is down without a release,
   and answers `500` when the pipeline doesn't start. The bridge coordinates
-  `acquire_media` with `Daemon.stop` / `start` / `release_media` across event
-  loops so a power-off during an in-flight acquire tears down the pipeline
-  without starting the relay, and clears an app-owned release even when
-  acquisition fails so the next `Daemon.start` still wires
-  `CommandServer.setup_media_server` (keeping idle sleep active) and retries
-  media.
+  `acquire_media` with `Daemon.stop` / `start` / `release_media` and task
+  cancellation across event loops and worker threads: a power-off, release or
+  cancellation during an in-flight acquire tears down the pipeline inside the
+  worker thread without starting the relay; `acquire_media` on a `stopped`,
+  `not_initialized` or `error` daemon clears `_media_released` without
+  starting the pipeline; and a pending or failed app/acquire recovery is
+  reconciled before the next `Daemon.start` so `CommandServer.setup_media_server`
+  (idle sleep) and media recovery stay active.
 - Since 1.14.0 the media server restarts its pipeline (stop, then a
   rebuild) after a pipeline error, at most 3 times in 60 s; WebRTC clients
   reconnect. Since 1.15.0 it then stops itself, frees the camera and audio and
