@@ -186,3 +186,77 @@ def test_a_daemon_restart_ends_the_choice():
     assert choice.from_app(choice.keep_on)
     choice.on_backend(new)
     assert not choice.from_app(choice.keep_on)
+
+
+def test_command_server_wobble_off_respects_dashboard_choice(monkeypatch):
+    """Exercise upstream.wrap_wobbling's CommandServer.process_command adapter
+    against the installed CommandServer and SetWobblingCmd (#354)."""
+    import logging
+
+    from reachy_mini.daemon.backend.abstract import Backend
+    from reachy_mini.daemon.commands import CommandServer
+    from reachy_mini.io.protocol import SetWobblingCmd
+    from reachy_mini.media.media_server import GstMediaServer
+
+    from reachy_bridge_runtime import audio_tee
+    from reachy_bridge_runtime.features import wobble
+
+    enabled = 0
+    disabled = 0
+
+    def fake_enable(_self, _cb) -> None:
+        nonlocal enabled
+        enabled += 1
+
+    def fake_disable(_self) -> None:
+        nonlocal disabled
+        disabled += 1
+
+    monkeypatch.setattr(GstMediaServer, "enable_wobbling", fake_enable)
+    monkeypatch.setattr(GstMediaServer, "disable_wobbling", fake_disable)
+    monkeypatch.setattr(GstMediaServer, "_on_wobbler_sample", GstMediaServer._on_wobbler_sample)
+    monkeypatch.setattr(Backend, "set_speech_offsets", Backend.set_speech_offsets)
+    monkeypatch.setattr(CommandServer, "process_command", CommandServer.process_command)
+    monkeypatch.setattr(Backend, "goto_sleep", Backend.goto_sleep)
+    monkeypatch.setattr(Backend, "reset_to_sleep", Backend.reset_to_sleep)
+    monkeypatch.setattr(Backend, "reset_to_init", Backend.reset_to_init)
+    monkeypatch.setattr(Backend, "_quiesce_aim_sources", Backend._quiesce_aim_sources)
+    monkeypatch.setattr(audio_tee, "is_installed", lambda: False)
+
+    wobble.apply()
+
+    class _Server(GstMediaServer):
+        def __init__(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class _Backend:
+        def __init__(self, media_server: _Server) -> None:
+            self.logger = logging.getLogger(__name__)
+            self.is_move_running = False
+            self._media_server = media_server
+            self.offsets: list[tuple[float, ...]] = []
+
+        def set_speech_offsets(self, value: tuple[float, ...]) -> None:
+            self.offsets.append(value)
+
+    server = _Server()
+    backend = _Backend(server)
+    commands = CommandServer(backend)
+
+    # Dashboard enables wobbling (outside CommandServer.process_command).
+    server.enable_wobbling(backend.set_speech_offsets)
+    assert enabled == 1
+
+    # An app turning wobbling off via CommandServer.process_command is ignored
+    # while the dashboard wants it on, and the command still completes cleanly.
+    responses: list[dict] = []
+    commands.process_command(SetWobblingCmd(enabled=False), responses.append)
+    assert disabled == 0
+    assert backend.offsets == [(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)]
+
+    # Dashboard turning it off directly still works.
+    server.disable_wobbling()
+    assert disabled == 1

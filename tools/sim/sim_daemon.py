@@ -13,9 +13,9 @@ this process only, then runs ``reachy-bridge-runtime`` as usual:
   ``daemon/start?wake_up=false`` comes up limp, and the idle reset's final
   ``disabled`` shows as asleep.
 - **Idle reset.** The daemon schedules its idle reset (sleep after an app
-  exits) on a backend event loop that only the media server creates, so a
-  ``--no-media`` daemon never runs it. Here a backend without that loop gets
-  one of its own, and the daemon's unmodified idle-reset code runs on it.
+  exits) on a command-layer event loop that only the media server creates, so
+  a ``--no-media`` daemon never runs it. Here a command layer starts with a
+  loop of its own, and the daemon's unmodified idle-reset code runs on it.
 
 Only for sim tests: never run the real robot through this.
 """
@@ -37,10 +37,6 @@ def _patch_motor_mode() -> None:
     def __init__(self, *args, **kwargs) -> None:  # type: ignore[no-untyped-def]
         original_init(self, *args, **kwargs)
         self._sim_motor_mode = MotorControlMode.Disabled
-        if getattr(self, "_log_loop", None) is None:
-            loop = asyncio.new_event_loop()
-            threading.Thread(target=loop.run_forever, name="sim-backend-loop", daemon=True).start()
-            self._log_loop = loop
 
     def get_motor_control_mode(self) -> MotorControlMode:
         return self._sim_motor_mode
@@ -53,11 +49,26 @@ def _patch_motor_mode() -> None:
     MujocoBackend.set_motor_control_mode = set_motor_control_mode
 
 
+def _patch_command_loop() -> None:
+    from reachy_mini.daemon.commands import CommandServer
+
+    original_init = CommandServer.__init__
+
+    def __init__(self, *args, **kwargs) -> None:  # type: ignore[no-untyped-def]
+        original_init(self, *args, **kwargs)
+        loop = asyncio.new_event_loop()
+        threading.Thread(target=loop.run_forever, name="sim-command-loop", daemon=True).start()
+        self._log_loop = loop
+
+    CommandServer.__init__ = __init__
+
+
 def main() -> int:
     # No usage telemetry from sim daemons (reachy-mini 1.13.0 sends it by
     # default), including ones started by hand.
     os.environ.setdefault("REACHY_MINI_TELEMETRY", "0")
     _patch_motor_mode()
+    _patch_command_loop()
     from reachy_bridge_runtime.main import main as runtime_main
 
     return runtime_main()

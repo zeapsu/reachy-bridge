@@ -103,6 +103,7 @@ _DAEMON = "reachy_mini.daemon.daemon"
 _APP_MAIN = "reachy_mini.daemon.app.main"
 _LOCK = "reachy_mini.daemon.robot_app_lock"
 _BACKEND = "reachy_mini.daemon.backend.abstract"
+_COMMANDS = "reachy_mini.daemon.commands"
 _MEDIA_SERVER = "reachy_mini.media.media_server"
 _APPS_VENV = "reachy_mini.apps.sources.local_common_venv"
 _ROBOT_BACKEND = "reachy_mini.daemon.backend.robot.backend"
@@ -111,7 +112,7 @@ _INTERPOLATION = "reachy_mini.utils.interpolation"
 # import of it: goto moves (wake-up, sleep, goto_target) and the backend's
 # goto_joint_positions.
 _MOVE_CLOCK_USERS = ("reachy_mini.motion.goto", _BACKEND)
-# Backend.__init__ keeps uploaded move audio in <tempdir>/<this>/audio.
+# CommandServer.__init__ keeps uploaded move audio in <tempdir>/<this>/audio.
 _UPLOADS_DIR = "reachy-mini-uploads"
 
 REQUIREMENTS: tuple[Requirement, ...] = (
@@ -178,23 +179,30 @@ REQUIREMENTS: tuple[Requirement, ...] = (
     ),
     Requirement(
         "idle_reset",
-        "the backend keeps its event loop in _log_loop and the idle reset in _idle_reset_task",
-        _source_mentions(_BACKEND, "Backend", "self._log_loop", "self._idle_reset_task"),
+        "Daemon.commands, the command layer, keeps its event loop in _log_loop and the idle reset in _idle_reset_task",
+        lambda: (
+            _source_mentions(_DAEMON, "Daemon.start", "self.commands = CommandServer(self.backend)")(),
+            _source_mentions(_COMMANDS, "CommandServer", "self._log_loop", "self._idle_reset_task")(),
+        ),
     ),
     Requirement(
         "idle_reset",
         "request_idle_reset schedules the reset on _log_loop with call_soon_threadsafe",
-        _source_mentions(_BACKEND, "Backend.request_idle_reset", "call_soon_threadsafe", "_maybe_start_idle_reset"),
+        _source_mentions(
+            _COMMANDS, "CommandServer.request_idle_reset", "call_soon_threadsafe", "_maybe_start_idle_reset"
+        ),
     ),
     Requirement(
         "idle_reset",
         "_maybe_start_idle_reset creates the reset task on the loop",
-        _source_mentions(_BACKEND, "Backend._maybe_start_idle_reset", "self._idle_reset_task = asyncio.create_task"),
+        _source_mentions(
+            _COMMANDS, "CommandServer._maybe_start_idle_reset", "self._idle_reset_task = asyncio.create_task"
+        ),
     ),
     Requirement(
         "idle_reset",
         "the slot's became-free hook requests the idle reset directly",
-        _source_mentions(_DAEMON, "Daemon._on_robot_slot_free", "backend.request_idle_reset("),
+        _source_mentions(_DAEMON, "Daemon._on_robot_slot_free", "commands.request_idle_reset("),
     ),
     Requirement(
         "app_bind",
@@ -248,7 +256,18 @@ REQUIREMENTS: tuple[Requirement, ...] = (
         "Daemon.acquire_media() takes the camera and microphone back after a release",
         lambda: (
             _coroutine(_DAEMON, "Daemon.acquire_media")(),
-            _source_mentions(_DAEMON, "Daemon.acquire_media", "_media_released", "_media_server.start()")(),
+            _coroutine(_DAEMON, "Daemon.release_media")(),
+            _coroutine(_DAEMON, "Daemon.stop")(),
+            _coroutine(_DAEMON, "Daemon._start_central_signaling_relay")(),
+            _coroutine(_DAEMON, "Daemon._stop_central_signaling_relay")(),
+            _function(_MEDIA_SERVER, "GstMediaServer.start")(),
+            _function(_MEDIA_SERVER, "GstMediaServer.stop")(),
+            # Since 1.15 a release counts as media down, and the server starts
+            # off the event loop, raising if it fails to start.
+            _source_mentions(
+                _DAEMON, "Daemon.acquire_media", "self._media_down()", "self._media_server.start", "_media_released"
+            )(),
+            _source_mentions(_DAEMON, "Daemon._media_down", "self._media_released")(),
         ),
     ),
     Requirement(
@@ -330,8 +349,17 @@ REQUIREMENTS: tuple[Requirement, ...] = (
     ),
     Requirement(
         "speaker_wobble",
-        "apps turn the wobble on and off through Backend.process_command",
-        _source_mentions(_BACKEND, "Backend.process_command", "SetWobblingCmd", "disable_wobbling"),
+        "apps turn the wobble on and off through CommandServer.process_command, on its backend",
+        lambda: (
+            _source_mentions(_COMMANDS, "CommandServer.__init__", "self.backend = backend")(),
+            _source_mentions(
+                _COMMANDS,
+                "CommandServer.process_command",
+                "SetWobblingCmd",
+                "disable_wobbling",
+                "self.backend.set_speech_offsets",
+            )(),
+        ),
     ),
     Requirement(
         "speaker_wobble",
@@ -362,7 +390,7 @@ REQUIREMENTS: tuple[Requirement, ...] = (
     Requirement(
         "camera",
         "is_local_camera_available",
-        _function("reachy_mini.daemon.utils", "is_local_camera_available"),
+        _function("reachy_mini.utils.daemon", "is_local_camera_available"),
     ),
     Requirement(
         "asoundrc",
@@ -390,7 +418,7 @@ REQUIREMENTS: tuple[Requirement, ...] = (
         "where the daemon keeps uploaded sounds and move audio",
         lambda: (
             _attr("reachy_mini.daemon.app.routers.media", "SOUNDS_TMP_DIR"),
-            _source_mentions(_BACKEND, "Backend", f'"{_UPLOADS_DIR}"', '"audio"')(),
+            _source_mentions(_COMMANDS, "CommandServer", f'"{_UPLOADS_DIR}"', '"audio"')(),
             _attr("huggingface_hub.constants", "HF_HUB_CACHE"),
         ),
     ),
@@ -456,6 +484,27 @@ def wrap_daemon_start(wrapper: Callable[..., Awaitable[Any]]) -> None:
     _wrap(Daemon, "start", wrapper)
 
 
+def wrap_daemon_stop(wrapper: Callable[..., Awaitable[Any]]) -> None:
+    """Replace ``Daemon.stop`` with ``wrapper(original, daemon, *args, **kwargs)``."""
+    from reachy_mini.daemon.daemon import Daemon
+
+    _wrap(Daemon, "stop", wrapper)
+
+
+def wrap_daemon_acquire_media(wrapper: Callable[..., Awaitable[Any]]) -> None:
+    """Replace ``Daemon.acquire_media`` with ``wrapper(original, daemon, *args, **kwargs)``."""
+    from reachy_mini.daemon.daemon import Daemon
+
+    _wrap(Daemon, "acquire_media", wrapper)
+
+
+def wrap_daemon_release_media(wrapper: Callable[..., Awaitable[Any]]) -> None:
+    """Replace ``Daemon.release_media`` with ``wrapper(original, daemon, *args, **kwargs)``."""
+    from reachy_mini.daemon.daemon import Daemon
+
+    _wrap(Daemon, "release_media", wrapper)
+
+
 def start_kinematics(kwargs: dict[str, Any]) -> str | None:
     """The kinematics engine an explicit ``Daemon.start`` call names."""
     return kwargs.get("kinematics_engine")
@@ -468,8 +517,11 @@ def with_kinematics(kwargs: dict[str, Any], engine: str) -> dict[str, Any]:
 def _wrap(owner: Any, name: str, wrapper: Callable[..., Any]) -> None:
     original = getattr(owner, name)
     key = f"{wrapper.__module__}.{wrapper.__qualname__}"
-    if getattr(original, "_bridge_wrapper", None) == key:
-        return
+    current: Any = original
+    while current is not None:
+        if getattr(current, "_bridge_wrapper", None) == key:
+            return
+        current = getattr(current, "__wrapped__", None)
 
     if inspect.iscoroutinefunction(original):
 
@@ -593,16 +645,22 @@ def backend_shutting_down(backend: Any) -> bool:
     return bool(getattr(backend, "is_shutting_down", False))
 
 
-def backend_loop(backend: Any) -> Any | None:
-    """The backend's own event loop, where the idle reset runs (``None`` until
-    the media server, or the sim launcher, creates it)."""
-    return getattr(backend, "_log_loop", None)
+def daemon_commands(daemon: Any) -> Any | None:
+    """The daemon's command layer (``CommandServer``, since 1.16), which runs
+    the idle reset; ``None`` while the backend is down."""
+    return getattr(daemon, "commands", None)
 
 
-def idle_reset_running(backend: Any) -> bool:
+def command_loop(commands: Any) -> Any | None:
+    """The command layer's own event loop, where the idle reset runs (``None``
+    until the media server, or the sim launcher, creates it)."""
+    return commands._log_loop
+
+
+def idle_reset_running(commands: Any) -> bool:
     """Whether the idle reset is waiting out its grace or moving. Call on
-    ``backend_loop(backend)``: the task is only created and cleared there."""
-    task = getattr(backend, "_idle_reset_task", None)
+    ``command_loop(commands)``: the task is only created and cleared there."""
+    task = commands._idle_reset_task
     return task is not None and not task.done()
 
 
@@ -703,15 +761,20 @@ def wrap_wobbling(
     quiesce: Callable[..., None],
 ) -> None:
     """Wrap the media server's wobbling and the backend's offsets, each as
-    ``wrapper(original, self, *args)``."""
+    ``wrapper(original, self, *args)``. Commands go through the daemon's
+    command layer; ``process_command`` still gets the backend they act on."""
     from reachy_mini.daemon.backend.abstract import Backend
+    from reachy_mini.daemon.commands import CommandServer
     from reachy_mini.media.media_server import GstMediaServer
+
+    def on_command(original: Any, commands: Any, *args: Any, **kwargs: Any) -> Any:
+        return process_command(lambda _backend, *a, **k: original(commands, *a, **k), commands.backend, *args, **kwargs)
 
     _wrap(GstMediaServer, "enable_wobbling", enable)
     _wrap(GstMediaServer, "disable_wobbling", disable)
     _wrap(GstMediaServer, "_on_wobbler_sample", on_sample)
     _wrap(Backend, "set_speech_offsets", set_offsets)
-    _wrap(Backend, "process_command", process_command)
+    _wrap(CommandServer, "process_command", on_command)
     _wrap(Backend, "goto_sleep", sleep)
     _wrap(Backend, "reset_to_sleep", sleep)
     # An app stop returns home through it; inside reset_to_sleep it nests.
@@ -780,29 +843,67 @@ def media_released(daemon: Any) -> bool:
     return bool(released() if callable(released) else released)
 
 
+def media_needs_acquire(daemon: Any) -> bool:
+    """Whether ``daemon`` has a media server whose pipeline is released or down."""
+    return getattr(daemon, "_media_server", None) is not None and bool(daemon._media_down())
+
+
+def media_running(daemon: Any) -> bool:
+    """Whether ``daemon``'s media server currently reports its pipeline running."""
+    server = getattr(daemon, "_media_server", None)
+    return bool(getattr(server, "is_running", False)) if server is not None else False
+
+
+def start_media_server(daemon: Any) -> bool:
+    """Start ``daemon``'s media server synchronously; False when absent or failed."""
+    server = getattr(daemon, "_media_server", None)
+    return bool(server.start()) if server is not None else False
+
+
+def stop_media_server(daemon: Any) -> None:
+    """Stop ``daemon``'s media server if present."""
+    server = getattr(daemon, "_media_server", None)
+    if server is not None:
+        server.stop()
+
+
+async def start_central_relay(daemon: Any) -> None:
+    await daemon._start_central_signaling_relay()
+
+
+async def stop_central_relay(daemon: Any) -> None:
+    await daemon._stop_central_signaling_relay()
+
+
 async def acquire_media(daemon: Any) -> None:
     """Restart the daemon's media server after an app released it (a no-op
-    when it isn't released). Only for a running daemon: it starts the
-    pipeline without the backend hookup that ``Daemon.start`` does."""
+    when it is up). Only for a running daemon: it starts the pipeline without
+    the command layer hookup that ``Daemon.start`` does. Raises if the
+    pipeline doesn't start (e.g. the camera is still held); media then stays
+    down."""
     await daemon.acquire_media()
 
 
 def forget_media_release(daemon: Any) -> None:
-    """Clear a stopped daemon's release, so its next ``start()`` brings the
-    media up (and hooks it to the backend) as on a fresh daemon."""
+    """Clear a daemon's release flag so its next ``start()`` brings the media
+    up and wires ``CommandServer.setup_media_server()`` as on a fresh daemon."""
     daemon._media_released = False
     daemon._status.media_released = False
+
+
+def daemon_status_state(daemon: Any) -> Any:
+    """The raw ``DaemonState`` enum on ``daemon._status.state``, or None."""
+    return getattr(getattr(daemon, "_status", None), "state", None)
 
 
 def daemon_state(daemon: Any) -> str | None:
     """The daemon's state (``running``, ``stopped``, ``starting``...), read
     without asking the backend; None if it can't be read."""
-    state = getattr(getattr(daemon, "_status", None), "state", None)
-    return getattr(state, "value", None)
+    return getattr(daemon_status_state(daemon), "value", None)
 
 
 def local_camera_available() -> bool:
-    from reachy_mini.daemon.utils import is_local_camera_available
+    from reachy_mini.utils.daemon import is_local_camera_available
 
     return bool(is_local_camera_available())
 

@@ -1,6 +1,6 @@
 # Daemon behaviour contract
 
-What the bridge can rely on from Pollen's daemon (`reachy-mini` 1.14.0), as
+What the bridge can rely on from Pollen's daemon (`reachy-mini` 1.16.0), as
 found in its source and confirmed on a Reachy Mini Lite. The controller is
 built against this document, not against assumptions. When the pinned daemon
 version changes, re-check every section against the new source.
@@ -46,7 +46,22 @@ every symbol it relies on; `reachy-bridge-runtime --check` verifies them.
   `PUT /api/telemetry` can turn it back on. The bridge's units, the sim
   test runner and `tools/sim/sim_daemon.py` set it.
   1.14.0 adds no other outbound call (its `adopt_legacy_login`, a local
-  file copy, runs only on the Wireless model).
+  file copy, runs only on the Wireless model). 1.15.0 to 1.16.0 leave
+  `telemetry.py` unchanged.
+- Move datasets: the daemon checks the Hugging Face Hub, without a token, for
+  newer copies of its default move datasets every 24 h
+  (`--dataset-update-interval`, 0 turns it off). Since 1.16.0 it also does so
+  at every process start, for the ones already cached, in a worker thread. The
+  telemetry switch doesn't cover it. The controller keeps its own lists, so a
+  move added or renamed upstream can differ from the list the dashboard shows.
+- NFC reader (since 1.15.0): on by default on a real robot (`--no-nfc` turns it
+  off), from process start. Every 2 s it lists the USB serial ports without
+  opening them and opens only one whose product string starts with `Winnie
+  NFC`; the Lite's motor bus reports `USB Single Serial`. The motor port search
+  skips NFC boards. The controller exposes no `/api/nfc/*` routes, and the NFC
+  methods don't move the robot, but a remote WebRTC session through the
+  daemon's JSON-RPC relay can read tags, enable the reader, write tags and
+  erase tags (pass `--no-nfc` if the accessory isn't used).
 - Local camera sharing: the daemon publishes BGR frames at 10 fps through
   `unixfdsink` on `/tmp/reachymini_camera_socket`, and apps read them with
   `unixfdsrc` (`media/media_server.py`, `media/camera_gstreamer.py`). The
@@ -61,11 +76,26 @@ every symbol it relies on; `reachy-bridge-runtime --check` verifies them.
   released, and `Daemon.start` keeps the release across a power cycle.
   **Bridge feature** (`features/media_return.py`): when an app's process
   ends and no newer app runs, a running daemon re-acquires the media; a
-  stopped one forgets the release, so its next start brings media up.
+  stopped one forgets the release, so its next start brings media up. Since
+  1.15.0 `acquire` also restarts a pipeline that is down without a release,
+  and answers `500` when the pipeline doesn't start. The bridge coordinates
+  `acquire_media` with `Daemon.stop` / `start` / `release_media` and task
+  cancellation under a single per-daemon lock across event loops and worker
+  threads: a power-off, release or cancellation during an in-flight acquire
+  tears down the pipeline synchronously without starting the relay;
+  `acquire_media` waits for an in-progress `starting` transition to settle,
+  and on a `stopped`, `not_initialized` or `error` daemon clears
+  `_media_released` without starting the pipeline; and a scheduled, in-flight
+  or failed recovery is reconciled before the next `Daemon.start` so
+  `CommandServer.setup_media_server` (idle sleep) and media recovery stay
+  active.
 - Since 1.14.0 the media server restarts its pipeline (stop, then a
   rebuild) after a pipeline error, at most 3 times in 60 s; WebRTC clients
-  reconnect. The rebuild goes through `_configure_webrtc` again, so the
-  bridge's signalling-host patch still applies.
+  reconnect. Since 1.15.0 it then stops itself, frees the camera and audio and
+  stops the central relay; the daemon stays `running` with media down until an
+  `acquire` or the next power-on, and `media/status` says `available: false`.
+  The rebuild goes through `_configure_webrtc` again, so the bridge's
+  signalling-host patch still applies.
 
 ## Daemon state and power
 
@@ -124,6 +154,19 @@ The controller derives its robot state from these two fields
 | `running` | `enabled` or `gravity_compensation` | `running` (on) |
 | `running` | `disabled` | `asleep` |
 | anything else | — | the daemon state as is (`stopped`, `starting`, `stopping`, `error`, …) |
+
+- **Motor voltage cap** (since 1.15.0, `reachy-mini-motor-controller` 1.6.0):
+  the controller limits every motor's average voltage to 6 V through Goal PWM:
+  79 % duty at a 7.6 V supply, 86 % at 7 V (1.5.6 allowed 100 %). It is written at
+  each backend start, every second, and after a mode change, which adds a
+  voltage read and a write to the motor bus each second. The initial write
+  retries transient I/O errors (5 attempts, configured by `RobotBackend`), and
+  periodic or post-mode-change failures log warnings. Goal PWM is volatile
+  (cleared by a physical power cycle or an operating-mode change), but both
+  1.5.6 and 1.6.0 call `reboot(true, ...)` (`on_error_status_only`), so healthy
+  motors are not rebooted at every backend start; rolling back to 1.5.6 without
+  power-cycling the robot or changing operating mode can leave the 6 V cap in
+  place.
 
 ## Kinematics engine
 
@@ -243,6 +286,10 @@ The current state is exposed at `GET /api/daemon/robot-app-lock-status`.
 
 - A local app acquiring the slot evicts a remote session (the peer gets
   `endSession`). A remote session is refused while a local app holds it.
+- Since 1.16.0 a Python SDK client reconnects by itself (0.5 s, doubling to
+  5 s) when the backend stops and starts again, so an app left running across a
+  power cycle can command the robot once it is back on. Stop the app before
+  powering off.
 - SDK clients talking to the daemon directly (HTTP, WebSocket) bypass the
   lock entirely. The bridge's expressions and manual controls are such
   clients, so the controller must not send them while an app runs.
@@ -266,8 +313,9 @@ The current state is exposed at `GET /api/daemon/robot-app-lock-status`.
 
 ## Idle reset
 
-Source: `request_idle_reset` and `_async_idle_reset` in
-`daemon/backend/abstract.py`; wired in `Daemon.start`.
+Source: `request_idle_reset` and `_async_idle_reset` in `daemon/commands.py`
+(`CommandServer`, the daemon's `commands`; in the backend up to 1.15.1); wired
+in `Daemon.start`.
 
 - **Trigger:** every transition of the slot to `free`, except a requested
   stop: since 1.14.0 the app monitor releases with `cleaned_up=True` once
@@ -287,9 +335,9 @@ Source: `request_idle_reset` and `_async_idle_reset` in
   the grace, the lift, the move to the sleep pose and its final wait, the robot
   goes limp about 5–8 s after the slot frees.
   The daemon state stays `running`, so the bridge shows asleep.
-- **Needs the backend's event loop**, which only exists with media enabled. A
-  daemon started with `--no-media` never runs the idle reset. The sim tests
-  (`tools/sim/sim_daemon.py`) give a `--no-media` backend that loop.
+- **Needs the command layer's event loop**, which only exists with media
+  enabled. A daemon started with `--no-media` never runs the idle reset. The sim tests
+  (`tools/sim/sim_daemon.py`) give a `--no-media` daemon that loop.
 - **Bridge patch:** the runtime's keep-awake feature
   (`runtime/.../features/keep_awake.py`) detaches the trigger during
   `stop-current-app`. Upstream skips it there since 1.14.0, so this is now
@@ -307,12 +355,12 @@ Source: `request_idle_reset` and `_async_idle_reset` in
   instead (rule 8 under Rules for the controller, #326).
 - **Bridge route (`features/idle_reset.py`, #292):** `GET
   /api/bridge/idle-reset` answers `{"pending": true}` from the reset's grace
-  period until it ends. It reads `_idle_reset_task` on the backend's loop,
+  period until it ends. It reads `_idle_reset_task` on the command layer's loop,
   where `request_idle_reset` schedules it with `call_soon_threadsafe` in the
   same step that marks the app `done` or `error`, so a read after the
-  controller sees the exit can't miss a reset about to start. No backend or
+  controller sees the exit can't miss a reset about to start. No command layer or
   no loop: `false`. A loop that doesn't answer within 0.5 s: `true`, so a
-  wedged backend loop holds power off for the full timeout and refuses app
+  wedged command loop holds power off for the full timeout and refuses app
   starts until the daemon restarts. A runtime whose `idle_reset` feature was
   skipped (a `--check` mismatch) answers 404, which the controller reads as
   nothing pending: the protection is then off.
@@ -339,6 +387,9 @@ Source: `apps/manager.py`; endpoints: `daemon/app/routers/apps.py`.
   signal a process (it has already exited). It still runs the return-to-home
   step below, so it can move the robot. On a `done` or `stopping` app it
   returns `400 No app is currently running`.
+- **Left-over apps** (since 1.15.0): the daemon records the app it spawned in
+  the user's `reachy_mini/running_apps/`, and the next daemon process kills
+  (SIGKILL) an app whose own daemon died.
 - **Requested stop** (`stop-current-app`): SIGINT, then SIGKILL of the process
   tree after 20 s. Then:
   - First, since 1.14.0, it stops a move still running (`stop_running_move`,
@@ -428,7 +479,7 @@ Source: `apps/manager.py`; endpoints: `daemon/app/routers/apps.py`.
   (:8043 inside :10000, or :7863 inside :7861 over plain http). An app that sends
   `X-Frame-Options` or a CSP `frame-ancestors` that leaves out the dashboard
   shows a blank frame; ↗ opens it in its own tab. Checked 2026-10-28: the
-  app base class in reachy-mini 1.12.0 (unchanged in 1.13.0 and 1.14.0),
+  app base class in reachy-mini 1.12.0 (still so in 1.16.0),
   Radio, Conversation App and Gradio's Python server send neither, and the
   proxy passes app headers through as they are. It strips the controller's own
   cookies (both ways), the local
