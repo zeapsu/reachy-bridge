@@ -16,6 +16,10 @@ name: Hardware QA gate
 # its files, its issue events (when the owner added `qa: passed`) and this
 # gate's statuses through the API, and sets the status and the `qa: passed`
 # label.
+#
+# Needs a repository Actions policy allowing `pull_request_target` and
+# `workflow_dispatch` for this workflow (GitHub blocks `pull_request_target`
+# by default on public repositories).
 on:
   pull_request_target:
     types: [opened, reopened, synchronize, labeled, unlabeled, edited]
