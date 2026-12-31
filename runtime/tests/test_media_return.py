@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import types
 from typing import Any
 
+import pytest
+from reachy_mini.daemon.daemon import Daemon as RealDaemon
 from reachy_mini.daemon.daemon import DaemonState
 
-from reachy_bridge_runtime.features import media_return
+from reachy_bridge_runtime import upstream
+from reachy_bridge_runtime.features import idle_reset, media_return
 
 
 class Daemon:
@@ -155,6 +159,280 @@ def test_a_failed_acquire_is_logged_not_raised(caplog: Any) -> None:
     manager = types.SimpleNamespace(daemon=daemon, current_app=None)
     assert asyncio.run(media_return.take_back(manager, None, "app")) is False
     assert "could not take them back" in caplog.text
+    # Cleared so the next Daemon.start() still wires CommandServer and retries media.
+    assert not daemon.media_released
+
+
+def _apply_media_return(monkeypatch: pytest.MonkeyPatch) -> None:
+    from reachy_mini.apps.manager import AppManager
+
+    monkeypatch.setattr(AppManager, "start_app", AppManager.start_app)
+    monkeypatch.setattr(RealDaemon, "start", RealDaemon.start)
+    monkeypatch.setattr(RealDaemon, "stop", RealDaemon.stop)
+    monkeypatch.setattr(RealDaemon, "acquire_media", RealDaemon.acquire_media)
+    monkeypatch.setattr(RealDaemon, "release_media", RealDaemon.release_media)
+    media_return.apply()
+
+
+class _FakeMediaServer:
+    def __init__(
+        self,
+        *,
+        fail_start: bool = False,
+        started_event: threading.Event | None = None,
+        allow_finish: threading.Event | None = None,
+    ) -> None:
+        self.is_running = False
+        self.fail_start = fail_start
+        self.started_event = started_event
+        self.allow_finish = allow_finish
+        self.start_calls = 0
+        self.stop_calls = 0
+
+    def start(self) -> bool:
+        self.start_calls += 1
+        if self.started_event is not None:
+            self.started_event.set()
+        if self.allow_finish is not None:
+            self.allow_finish.wait(timeout=5)
+        if self.fail_start:
+            self.is_running = False
+            return False
+        self.is_running = True
+        return True
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        self.is_running = False
+
+    def close(self) -> None:
+        self.stop()
+
+    def set_message_handler(self, _handler: Any) -> None:
+        pass
+
+    def set_peer_disconnect_handler(self, _handler: Any) -> None:
+        pass
+
+    def set_pose_provider(self, _provider: Any) -> None:
+        pass
+
+    def send_data_message(self, *_args: Any, **_kwargs: Any) -> None:
+        pass
+
+
+def _real_daemon(media_server: _FakeMediaServer, *, released: bool = True) -> RealDaemon:
+    daemon = RealDaemon(no_media=True)
+    daemon._media_server = media_server  # type: ignore[assignment]
+    daemon._media_released = released
+    daemon._status.media_released = released
+    daemon._status.state = DaemonState.RUNNING
+    daemon.backend = None
+    daemon.commands = None
+    return daemon
+
+
+def test_stop_during_blocked_acquire_leaves_media_stopped_and_no_relay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop overlapping acquire_media's worker thread (even across event loops)
+    must not leave media or the central relay running on a stopped daemon."""
+    _apply_media_return(monkeypatch)
+    entered = threading.Event()
+    unblock = threading.Event()
+    server = _FakeMediaServer(started_event=entered, allow_finish=unblock)
+    daemon = _real_daemon(server, released=True)
+    relay_starts = 0
+
+    async def start_relay() -> None:
+        nonlocal relay_starts
+        relay_starts += 1
+
+    async def stop_relay() -> None:
+        pass
+
+    daemon._start_central_signaling_relay = start_relay  # type: ignore[method-assign]
+    daemon._stop_central_signaling_relay = stop_relay  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        acquire_task = asyncio.create_task(daemon.acquire_media())
+        assert await asyncio.to_thread(entered.wait, 5)
+
+        # Stop from a second event loop in another thread to verify cross-loop coordination.
+        stop_error: list[BaseException] = []
+
+        def stop_in_other_loop() -> None:
+            try:
+                asyncio.run(daemon.stop(goto_sleep_on_stop=False))
+            except BaseException as exc:  # pragma: no cover
+                stop_error.append(exc)
+
+        stopper = threading.Thread(target=stop_in_other_loop)
+        stopper.start()
+        await asyncio.to_thread(stopper.join, 5)
+        assert not stop_error
+        assert daemon.status().state == DaemonState.STOPPED
+
+        unblock.set()
+        await acquire_task
+
+    asyncio.run(scenario())
+    assert daemon.status().state == DaemonState.STOPPED
+    assert daemon.media_available is False
+    assert server.is_running is False
+    assert server.stop_calls == 1
+    assert relay_starts == 0
+
+
+def test_stop_during_relay_start_tears_down_relay_and_media(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _apply_media_return(monkeypatch)
+    server = _FakeMediaServer()
+    daemon = _real_daemon(server, released=True)
+    relay_entered = asyncio.Event()
+    relay_release = asyncio.Event()
+    relay_stops = 0
+
+    async def start_relay() -> None:
+        relay_entered.set()
+        await relay_release.wait()
+
+    async def stop_relay() -> None:
+        nonlocal relay_stops
+        relay_stops += 1
+
+    daemon._start_central_signaling_relay = start_relay  # type: ignore[method-assign]
+    daemon._stop_central_signaling_relay = stop_relay  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        acquire_task = asyncio.create_task(daemon.acquire_media())
+        await asyncio.wait_for(relay_entered.wait(), timeout=5)
+        await daemon.stop(goto_sleep_on_stop=False)
+        relay_release.set()
+        await acquire_task
+
+    asyncio.run(scenario())
+    assert daemon.status().state == DaemonState.STOPPED
+    assert daemon.media_available is False
+    assert server.stop_calls == 1
+    assert relay_stops == 1
+
+
+def test_failed_acquire_then_power_cycle_keeps_idle_reset_working(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an app exits and media recovery fails, clearing the app-owned release
+    keeps media_available False now and ensures the next start() still calls
+    CommandServer.setup_media_server() so idle sleep works after a power cycle."""
+    from reachy_mini.daemon import daemon as daemon_mod
+    from reachy_mini.io.protocol import MotorControlMode
+
+    class _FakeWSServer:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(daemon_mod, "WSServer", _FakeWSServer)
+    _apply_media_return(monkeypatch)
+    server = _FakeMediaServer(fail_start=True)
+    daemon = _real_daemon(server, released=True)
+
+    async def noop() -> None:
+        pass
+
+    daemon._start_central_signaling_relay = noop  # type: ignore[method-assign]
+    daemon._stop_central_signaling_relay = noop  # type: ignore[method-assign]
+
+    class _FakeBackend:
+        def __init__(self) -> None:
+            self.ready = threading.Event()
+            self.should_stop = threading.Event()
+            self.is_shutting_down = False
+            self.error: str | None = None
+            self._media_server: Any = None
+            self.logger = daemon.logger
+
+        def wrapped_run(self) -> None:
+            self.ready.set()
+            self.should_stop.wait(timeout=5)
+
+        def get_status(self) -> Any:
+            return types.SimpleNamespace(error=None)
+
+        def get_motor_control_mode(self) -> MotorControlMode:
+            return MotorControlMode.Enabled
+
+        def build_state_json(self) -> str:
+            return "{}"
+
+        def close(self) -> None:
+            pass
+
+    daemon._setup_backend = lambda **_kwargs: _FakeBackend()  # type: ignore[method-assign]
+    daemon._publish_status = lambda: None  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        manager = types.SimpleNamespace(daemon=daemon, current_app=None)
+        assert await media_return.take_back(manager, None, "crashing-app") is False
+        # Release cleared, yet media stays unavailable while the pipeline is down.
+        assert daemon.media_released is False
+        assert daemon.media_available is False
+
+        # Power cycle: stop, then start again (even if the camera comes back now).
+        await daemon.stop(goto_sleep_on_stop=False)
+        server.fail_start = False
+        try:
+            state = await daemon.start(mockup_sim=True, wake_up_on_start=False)
+            assert state == DaemonState.RUNNING
+            assert daemon.commands is not None
+            assert upstream.command_loop(daemon.commands) is not None
+            assert daemon.media_available is True
+
+            # An app crash now still triggers idle sleep and /api/bridge/idle-reset reports pending.
+            daemon.commands.request_idle_reset()
+            assert await idle_reset.pending(daemon.commands) is True
+            daemon.commands.cancel_idle_reset()
+            assert await idle_reset.pending(daemon.commands) is False
+        finally:
+            loop = upstream.command_loop(daemon.commands) if daemon.commands is not None else None
+            await daemon.stop(goto_sleep_on_stop=False)
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(loop.stop)
+
+    asyncio.run(scenario())
+
+
+def test_a_new_release_during_take_back_is_not_cleared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _apply_media_return(monkeypatch)
+    entered = threading.Event()
+    unblock = threading.Event()
+    server = _FakeMediaServer(fail_start=True, started_event=entered, allow_finish=unblock)
+    daemon = _real_daemon(server, released=True)
+
+    async def noop() -> None:
+        pass
+
+    daemon._start_central_signaling_relay = noop  # type: ignore[method-assign]
+    daemon._stop_central_signaling_relay = noop  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        manager = types.SimpleNamespace(daemon=daemon, current_app=None)
+        task = asyncio.create_task(media_return.take_back(manager, None, "old-app"))
+        assert await asyncio.to_thread(entered.wait, 5)
+        await daemon.release_media()
+        unblock.set()
+        assert await task is False
+
+    asyncio.run(scenario())
+    assert daemon.media_released is True
 
 
 def test_it_is_a_core_feature() -> None:

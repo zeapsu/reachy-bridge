@@ -256,6 +256,12 @@ REQUIREMENTS: tuple[Requirement, ...] = (
         "Daemon.acquire_media() takes the camera and microphone back after a release",
         lambda: (
             _coroutine(_DAEMON, "Daemon.acquire_media")(),
+            _coroutine(_DAEMON, "Daemon.release_media")(),
+            _coroutine(_DAEMON, "Daemon.stop")(),
+            _coroutine(_DAEMON, "Daemon._start_central_signaling_relay")(),
+            _coroutine(_DAEMON, "Daemon._stop_central_signaling_relay")(),
+            _function(_MEDIA_SERVER, "GstMediaServer.start")(),
+            _function(_MEDIA_SERVER, "GstMediaServer.stop")(),
             # Since 1.15 a release counts as media down, and the server starts
             # off the event loop, raising if it fails to start.
             _source_mentions(
@@ -384,7 +390,7 @@ REQUIREMENTS: tuple[Requirement, ...] = (
     Requirement(
         "camera",
         "is_local_camera_available",
-        _function("reachy_mini.daemon.utils", "is_local_camera_available"),
+        _function("reachy_mini.utils.daemon", "is_local_camera_available"),
     ),
     Requirement(
         "asoundrc",
@@ -478,6 +484,27 @@ def wrap_daemon_start(wrapper: Callable[..., Awaitable[Any]]) -> None:
     _wrap(Daemon, "start", wrapper)
 
 
+def wrap_daemon_stop(wrapper: Callable[..., Awaitable[Any]]) -> None:
+    """Replace ``Daemon.stop`` with ``wrapper(original, daemon, *args, **kwargs)``."""
+    from reachy_mini.daemon.daemon import Daemon
+
+    _wrap(Daemon, "stop", wrapper)
+
+
+def wrap_daemon_acquire_media(wrapper: Callable[..., Awaitable[Any]]) -> None:
+    """Replace ``Daemon.acquire_media`` with ``wrapper(original, daemon, *args, **kwargs)``."""
+    from reachy_mini.daemon.daemon import Daemon
+
+    _wrap(Daemon, "acquire_media", wrapper)
+
+
+def wrap_daemon_release_media(wrapper: Callable[..., Awaitable[Any]]) -> None:
+    """Replace ``Daemon.release_media`` with ``wrapper(original, daemon, *args, **kwargs)``."""
+    from reachy_mini.daemon.daemon import Daemon
+
+    _wrap(Daemon, "release_media", wrapper)
+
+
 def start_kinematics(kwargs: dict[str, Any]) -> str | None:
     """The kinematics engine an explicit ``Daemon.start`` call names."""
     return kwargs.get("kinematics_engine")
@@ -490,8 +517,11 @@ def with_kinematics(kwargs: dict[str, Any], engine: str) -> dict[str, Any]:
 def _wrap(owner: Any, name: str, wrapper: Callable[..., Any]) -> None:
     original = getattr(owner, name)
     key = f"{wrapper.__module__}.{wrapper.__qualname__}"
-    if getattr(original, "_bridge_wrapper", None) == key:
-        return
+    current: Any = original
+    while current is not None:
+        if getattr(current, "_bridge_wrapper", None) == key:
+            return
+        current = getattr(current, "__wrapped__", None)
 
     if inspect.iscoroutinefunction(original):
 
@@ -813,6 +843,32 @@ def media_released(daemon: Any) -> bool:
     return bool(released() if callable(released) else released)
 
 
+def media_needs_acquire(daemon: Any) -> bool:
+    """Whether ``daemon`` has a media server whose pipeline is released or down."""
+    return getattr(daemon, "_media_server", None) is not None and bool(daemon._media_down())
+
+
+def start_media_server(daemon: Any) -> bool:
+    """Start ``daemon``'s media server synchronously; False when absent or failed."""
+    server = getattr(daemon, "_media_server", None)
+    return bool(server.start()) if server is not None else False
+
+
+def stop_media_server(daemon: Any) -> None:
+    """Stop ``daemon``'s media server if present."""
+    server = getattr(daemon, "_media_server", None)
+    if server is not None:
+        server.stop()
+
+
+async def start_central_relay(daemon: Any) -> None:
+    await daemon._start_central_signaling_relay()
+
+
+async def stop_central_relay(daemon: Any) -> None:
+    await daemon._stop_central_signaling_relay()
+
+
 async def acquire_media(daemon: Any) -> None:
     """Restart the daemon's media server after an app released it (a no-op
     when it is up). Only for a running daemon: it starts the pipeline without
@@ -823,8 +879,8 @@ async def acquire_media(daemon: Any) -> None:
 
 
 def forget_media_release(daemon: Any) -> None:
-    """Clear a stopped daemon's release, so its next ``start()`` brings the
-    media up (and hooks it to the backend) as on a fresh daemon."""
+    """Clear a daemon's release flag so its next ``start()`` brings the media
+    up and wires ``CommandServer.setup_media_server()`` as on a fresh daemon."""
     daemon._media_released = False
     daemon._status.media_released = False
 
@@ -837,7 +893,7 @@ def daemon_state(daemon: Any) -> str | None:
 
 
 def local_camera_available() -> bool:
-    from reachy_mini.daemon.utils import is_local_camera_available
+    from reachy_mini.utils.daemon import is_local_camera_available
 
     return bool(is_local_camera_available())
 

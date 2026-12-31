@@ -58,8 +58,10 @@ every symbol it relies on; `reachy-bridge-runtime --check` verifies them.
   off), from process start. Every 2 s it lists the USB serial ports without
   opening them and opens only one whose product string starts with `Winnie
   NFC`; the Lite's motor bus reports `USB Single Serial`. The motor port search
-  skips NFC boards. `/api/nfc/*` and the WebRTC `nfc.*` methods don't move the
-  robot; the controller exposes neither.
+  skips NFC boards. The controller exposes no `/api/nfc/*` routes, and the NFC
+  methods don't move the robot, but a remote WebRTC session through the
+  daemon's JSON-RPC relay can read tags, enable the reader, write tags and
+  erase tags (pass `--no-nfc` if the accessory isn't used).
 - Local camera sharing: the daemon publishes BGR frames at 10 fps through
   `unixfdsink` on `/tmp/reachymini_camera_socket`, and apps read them with
   `unixfdsrc` (`media/media_server.py`, `media/camera_gstreamer.py`). The
@@ -76,7 +78,13 @@ every symbol it relies on; `reachy-bridge-runtime --check` verifies them.
   ends and no newer app runs, a running daemon re-acquires the media; a
   stopped one forgets the release, so its next start brings media up. Since
   1.15.0 `acquire` also restarts a pipeline that is down without a release,
-  and answers `500` when the pipeline doesn't start.
+  and answers `500` when the pipeline doesn't start. The bridge coordinates
+  `acquire_media` with `Daemon.stop` / `start` / `release_media` across event
+  loops so a power-off during an in-flight acquire tears down the pipeline
+  without starting the relay, and clears an app-owned release even when
+  acquisition fails so the next `Daemon.start` still wires
+  `CommandServer.setup_media_server` (keeping idle sleep active) and retries
+  media.
 - Since 1.14.0 the media server restarts its pipeline (stop, then a
   rebuild) after a pipeline error, at most 3 times in 60 s; WebRTC clients
   reconnect. Since 1.15.0 it then stops itself, frees the camera and audio and
@@ -147,9 +155,14 @@ The controller derives its robot state from these two fields
   the controller limits every motor's average voltage to 6 V through Goal PWM:
   79 % duty at a 7.6 V supply, 86 % at 7 V (1.5.6 allowed 100 %). It is written at
   each backend start, every second, and after a mode change, which adds a
-  voltage read and a write to the motor bus each second. A backend start fails
-  if the first write does. Goal PWM isn't saved: the reboot at each backend
-  start clears it, so a rollback brings full duty back.
+  voltage read and a write to the motor bus each second. The initial write
+  retries transient I/O errors (5 attempts, configured by `RobotBackend`), and
+  periodic or post-mode-change failures log warnings. Goal PWM is volatile
+  (cleared by a physical power cycle or an operating-mode change), but both
+  1.5.6 and 1.6.0 call `reboot(true, ...)` (`on_error_status_only`), so healthy
+  motors are not rebooted at every backend start; rolling back to 1.5.6 without
+  power-cycling the robot or changing operating mode can leave the 6 V cap in
+  place.
 
 ## Kinematics engine
 

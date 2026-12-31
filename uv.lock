@@ -1641,7 +1641,7 @@ requires-dist = [
     { name = "opencv-python-headless", specifier = "<5" },
     { name = "placo", specifier = "==0.9.14" },
     { name = "pyyaml" },
-    { name = "reachy-mini", specifier = ">=1.12" },
+    { name = "reachy-mini", specifier = ">=1.16.0" },
 ]
 provides-extras = ["sim"]
 

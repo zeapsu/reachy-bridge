@@ -8,7 +8,7 @@ dependencies = [
     # A floor, not a pin: uv.lock records the exact tested version, and #155
     # bumps it as Pollen releases. Upstream internals are only touched in
     # reachy_bridge_runtime/upstream.py.
-    "reachy-mini>=1.12",
+    "reachy-mini>=1.16.0",
     "numpy",
     "pyyaml",
     # JPEG encoding for /api/camera/stream.mjpg. reachy-mini ships OpenCV only

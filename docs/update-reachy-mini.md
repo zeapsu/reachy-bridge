@@ -39,7 +39,11 @@ The checks decide, not your reading of the code:
    compares status codes and the shape of each JSON answer (fields and their
    types, not values) for every daemon route the controller and `smoke.py`
    call, and fails on any difference not listed in
-   `tools/sim/contract-changes.json`.
+   `tools/sim/contract-changes.json`. When an out-of-bounds seam change makes
+   the branch incompatible with `main`'s lock, record the baseline from a clean
+   `main` checkout (`uv run python tools/sim/run.py --record /tmp/base.json`),
+   record the candidate from the branch (`--record /tmp/cand.json`), and
+   compare with `python3 -I tools/sim/differential.py compare /tmp/base.json /tmp/cand.json`.
 5. `cargo test` and `bun test` only if you touched anything they cover (you
    shouldn't have; see the allowed paths).
 
