@@ -144,8 +144,8 @@ The controller derives its robot state from these two fields
 | anything else | — | the daemon state as is (`stopped`, `starting`, `stopping`, `error`, …) |
 
 - **Motor voltage cap** (since 1.15.0, `reachy-mini-motor-controller` 1.6.0):
-  the controller limits every motor's average voltage to 6 V through Goal PWM,
-  about 79 % duty on the Lite's supply (1.5.6 allowed 100 %). It is written at
+  the controller limits every motor's average voltage to 6 V through Goal PWM:
+  79 % duty at a 7.6 V supply, 86 % at 7 V (1.5.6 allowed 100 %). It is written at
   each backend start, every second, and after a mode change, which adds a
   voltage read and a write to the motor bus each second. A backend start fails
   if the first write does. Goal PWM isn't saved: the reboot at each backend
