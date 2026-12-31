@@ -1,8 +1,9 @@
-"""The idle reset state route (#292), against a backend loop in its own thread."""
+"""The idle reset state route (#292), against a command loop in its own thread."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 import threading
 import time
@@ -33,7 +34,7 @@ def loop() -> Iterator[asyncio.AbstractEventLoop]:
     loop.close()
 
 
-class Backend:
+class Commands:
     """The two attributes the feature reads, scheduled the way upstream does."""
 
     def __init__(self, loop: asyncio.AbstractEventLoop | None, reset_s: float = 0.3) -> None:
@@ -49,12 +50,12 @@ class Backend:
         self._idle_reset_task = asyncio.create_task(asyncio.sleep(self.reset_s))
 
 
-def _app(monkeypatch: pytest.MonkeyPatch, backend: object | None) -> FastAPI:
+def _app(monkeypatch: pytest.MonkeyPatch, commands: object | None) -> FastAPI:
     daemon_main = types.ModuleType("reachy_mini.daemon.app.main")
 
     def create_app(*_args, **_kwargs) -> FastAPI:
         app = FastAPI()
-        app.state.daemon = types.SimpleNamespace(backend=backend)
+        app.state.daemon = types.SimpleNamespace(commands=commands)
         return app
 
     daemon_main.create_app = create_app
@@ -78,24 +79,24 @@ async def _pending(app: FastAPI) -> bool:
 async def test_pending_from_the_request_until_the_reset_ends(
     monkeypatch: pytest.MonkeyPatch, loop: asyncio.AbstractEventLoop
 ) -> None:
-    backend = Backend(loop)
-    app = _app(monkeypatch, backend)
+    commands = Commands(loop)
+    app = _app(monkeypatch, commands)
     assert await _pending(app) is False
     # Read straight after the request, before the loop has created the task:
     # the read queues behind the scheduling, so it still sees the reset.
-    backend.request_idle_reset()
+    commands.request_idle_reset()
     assert await _pending(app) is True
     deadline = time.monotonic() + 5
     while await _pending(app):
         assert time.monotonic() < deadline
         await asyncio.sleep(0.05)
-    assert backend._idle_reset_task is not None and backend._idle_reset_task.done()
+    assert commands._idle_reset_task is not None and commands._idle_reset_task.done()
 
 
 @pytest.mark.asyncio
-async def test_no_backend_or_no_loop_is_not_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_no_commands_or_no_loop_is_not_pending(monkeypatch: pytest.MonkeyPatch) -> None:
     assert await _pending(_app(monkeypatch, None)) is False
-    assert await _pending(_app(monkeypatch, Backend(None))) is False
+    assert await _pending(_app(monkeypatch, Commands(None))) is False
 
 
 @pytest.mark.asyncio
@@ -103,13 +104,41 @@ async def test_a_loop_that_does_not_answer_reads_as_pending(
     monkeypatch: pytest.MonkeyPatch, loop: asyncio.AbstractEventLoop
 ) -> None:
     monkeypatch.setattr(idle_reset, "READ_TIMEOUT_S", 0.1)
-    app = _app(monkeypatch, Backend(loop))
+    app = _app(monkeypatch, Commands(loop))
     blocked = threading.Event()
     loop.call_soon_threadsafe(lambda: blocked.wait(2))
     try:
         assert await _pending(app) is True
     finally:
         blocked.set()
+
+
+@pytest.mark.asyncio
+async def test_pending_reads_the_installed_daemons_own_reset(
+    monkeypatch: pytest.MonkeyPatch, loop: asyncio.AbstractEventLoop
+) -> None:
+    # Upstream's CommandServer, not a stand-in: the reset moved there from
+    # Backend in 1.16, and a stand-in alone kept passing (#354).
+    from reachy_mini.daemon.commands import CommandServer
+    from reachy_mini.io.protocol import MotorControlMode
+
+    ready = threading.Event()
+    ready.set()
+    backend = types.SimpleNamespace(
+        logger=logging.getLogger(__name__),
+        ready=ready,
+        is_shutting_down=False,
+        get_motor_control_mode=lambda: MotorControlMode.Enabled,
+    )
+    commands = CommandServer(backend)
+    app = _app(monkeypatch, commands)
+    assert await _pending(app) is False  # no loop yet (--no-media)
+    commands._log_loop = loop
+    assert await _pending(app) is False
+    commands.request_idle_reset()
+    assert await _pending(app) is True
+    commands.cancel_idle_reset()
+    assert await _pending(app) is False
 
 
 def test_it_is_a_core_route_feature() -> None:
